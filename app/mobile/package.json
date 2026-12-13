@@ -1,7 +1,7 @@
 {
   "name": "hamboard-mobile-web",
   "private": true,
-  "version": "0.3.61",
+  "version": "0.3.62",
   "description": "Hamboard mobile web app deployment package",
   "scripts": {
     "mobile:build": "node scripts/prepare-mobile-deploy.mjs",
@@ -10,6 +10,8 @@
     "qa:two-way-sync": "node scripts/validate-mobile-two-way-sync.mjs",
     "qa:asset-upload": "node scripts/validate-mobile-asset-upload.mjs",
     "qa:sync-ui": "node scripts/validate-mobile-sync-ui.mjs",
-    "qa:link-failure-ui": "node scripts/validate-mobile-link-failure-ui.mjs"
+    "qa:link-failure-ui": "node scripts/validate-mobile-link-failure-ui.mjs",
+    "qa:mindmap-ui": "node scripts/validate-mobile-mindmap-ui.mjs",
+    "qa:mindmap-browser": "npm run mobile:build && node scripts/validate-mobile-mindmap-browser.cjs"
   }
 }

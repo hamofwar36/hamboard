@@ -859,6 +859,8 @@
   }
 
   function showScreen(screen,{heading="햄보드",back=false,account=false,nav=""}={}){
+    if(currentScreen===blockEditorScreen&&screen!==blockEditorScreen&&screen!==mindmapReaderScreen)mindmapBlockReturn=null;
+    if(currentScreen===mindmapReaderScreen&&screen!==mindmapReaderScreen){mmCancel();mmClosePanel();if(phoneMap)phoneMap.layout=false;if(screen!==blockEditorScreen)phoneMap=null}
     if(currentScreen&&currentScreen!==screen)currentScreen.hidden=true;
     screen.hidden=false;
     currentScreen=screen;
@@ -2002,7 +2004,7 @@
       return false
     }
     current.unit.stages=current.unit.stages&&typeof current.unit.stages==="object"?current.unit.stages:{};
-    const list=Array.isArray(current.unit.stages[edit.stageId])?current.unit.stages[edit.stageId]:null;
+    const list=mmBlockList(current.unit,edit.stageId,edit.parentPath);
     if(!list){
       setMobileBlockEditorStatus("편집할 파트를 찾지 못했습니다.");
       return false
@@ -2029,7 +2031,7 @@
       edit.creating=false
     }else{
       let target=edit.blockId?list.find(item=>String(item?.id||"")===edit.blockId):null;
-      if(!target&&edit.blockIndex>=0&&edit.blockIndex<list.length)target=list[edit.blockIndex];
+      if(!target&&!edit.blockId&&edit.blockIndex>=0&&edit.blockIndex<list.length)target=list[edit.blockIndex];
       if(!target||target.type!==edit.type){
         setMobileBlockEditorStatus("편집할 블록을 찾지 못했습니다.");
         return false
@@ -2090,16 +2092,17 @@
     blockSaveTimer=0;
     hideMobileBlockFormatBar();
     activeBlockEditor=null;
+    if(mindmapBlockReturn){const back=mindmapBlockReturn;mindmapBlockReturn=null;renderDocument("mindmap",back.id,back.folder);return}
     const project=(snapshot().projects||[]).find(item=>String(item?.id||"")===String(activeDocumentId||""));
     if(!project){renderHome();return}
     showScreen(projectReaderScreen,{heading:"홈",back:true,account:false,nav:"library"});
     renderProject(project)
   }
 
-  function openMobileBlockEditor(stageId,blockIndex=-1,type="detail"){
+  function openMobileBlockEditor(stageId,blockIndex=-1,type="detail",parentPath=[]){
     const projectId=String(activeDocumentId||""),episodeId=String(activeEpisodeId||"");
     const initial=mobileProjectContext(projectId,episodeId);
-    const blocks=Array.isArray(initial.unit?.stages?.[stageId])?initial.unit.stages[stageId]:null;
+    const blocks=mmBlockList(initial.unit,stageId,parentPath);
     const index=Number(blockIndex),existing=blocks&&Number.isInteger(index)&&index>=0&&index<blocks.length?blocks[index]:null;
     if(!initial.project||!initial.unit||!blocks)return;
     type=existing?.type==="script"?"script":existing?"detail":type==="script"?"script":"detail";
@@ -2107,7 +2110,7 @@
     clearTimeout(blockSaveTimer);
     blockSaveTimer=0;
     activeBlockEditor={
-      projectId,episodeId,stageId:String(stageId||""),blockIndex:existing?index:-1,
+      projectId,episodeId,parentPath:[...parentPath],stageId:String(stageId||""),blockIndex:existing?index:-1,
       blockId:existing?String(existing.id||""):"",creating:!existing,completed:Boolean(existing?.completed),type,
       scriptBlocks:type==="script"&&Array.isArray(existing?.scriptBlocks)?clone(existing.scriptBlocks):type==="script"?[mobileScriptLine()]:[],
       characters:type==="script"&&Array.isArray(initial.project.characters)?initial.project.characters:[],
@@ -2169,8 +2172,8 @@
     blockSaveTimer=0;
     await blockSaveChain;
     if(activeBlockEditor!==edit)return;
-    const current=mobileProjectContext(edit.projectId,edit.episodeId),list=Array.isArray(current.unit?.stages?.[edit.stageId])?current.unit.stages[edit.stageId]:null;
-    const target=(list||[]).find(item=>String(item?.id||"")===String(edit.blockId||""))||(list&&edit.blockIndex>=0&&edit.blockIndex<list.length?list[edit.blockIndex]:null);
+    const current=mobileProjectContext(edit.projectId,edit.episodeId),list=mmBlockList(current.unit,edit.stageId,edit.parentPath);
+    const target=(list||[]).find(item=>String(item?.id||"")===String(edit.blockId||""))||(!edit.blockId&&list&&edit.blockIndex>=0&&edit.blockIndex<list.length?list[edit.blockIndex]:null);
     if(!current.project||!current.unit||!target||target.type!==edit.type){
       setMobileBlockEditorStatus("삭제할 블록을 찾지 못했습니다.");
       return
@@ -2187,7 +2190,7 @@
     setMobileBlockEditorStatus("");
     try{
       const index=list.indexOf(target);
-      pushMobileTrash(current.state,"block",target.title||"제목 없는 블록",target,{projectId:current.project.id,episodeId:current.project.kind==="long"?current.unit.id:null,stageId:edit.stageId,index});
+      pushMobileTrash(current.state,"block",target.title||"제목 없는 블록",target,{projectId:current.project.id,episodeId:current.project.kind==="long"?current.unit.id:null,stageId:edit.stageId,parentPath:edit.parentPath||[],index});
       list.splice(index,1);
       current.project.updatedAt=new Date().toISOString();
       await repository.replaceState(current.state);
@@ -3852,81 +3855,350 @@
     hydrateNoteImages(note).catch(error=>logDiagnostic("warn","ASSET","노트 이미지를 표시하지 못했습니다.",error))
   }
 
-  function renderMindmap(mindmap){
-    $("#mindmapReaderTitle").textContent=mindmap.title||"제목 없는 마인드맵";
-    $("#mindmapReaderSubtitle").textContent=mindmap.subtitle||"";
-    $("#mindmapReaderSubtitle").hidden=!mindmap.subtitle;
-    const canvas=$("#mindmapReaderCanvas"),nodesHost=$("#mindmapReaderNodes"),edgesHost=$("#mindmapReaderEdges");
-    nodesHost.replaceChildren();
-    edgesHost.replaceChildren();
-    const nodes=Array.isArray(mindmap.nodes)?mindmap.nodes:[],groups=Array.isArray(mindmap.groups)?mindmap.groups:[];
-    if(!nodes.length&&!groups.length){
-      canvas.style.width="100%";
-      canvas.style.height="220px";
-      nodesHost.append(element("div","empty-mindmap","등록된 노드가 없습니다."));
-      return
+  // Transient phone interaction state. Only completed edits go through the guarded repository.
+  let phoneMap=null,mindmapBlockReturn=null,mindmapViewReturn=null;
+  const mmNumber=(value,fallback=0)=>Number.isFinite(Number(value))?Number(value):fallback;
+  const mmRect=item=>({x:mmNumber(item.x),y:mmNumber(item.y),w:mmNumber(item.w,220),h:mmNumber(item.h,130)});
+  const mmItems=map=>[...(map.groups||[]),...(map.nodes||[])];
+  const mmFind=(map,id)=>mmItems(map).find(item=>String(item.id)===String(id));
+  const mmSignature=map=>JSON.stringify(map);
+  const mmTextHtml=text=>String(text||"").split("\n").map(line=>`<p>${line.replace(/[&<>]/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[char]))||"<br>"}</p>`).join("");
+  function mmBlockList(unit,stageId,parentPath=[]){
+    let list=unit?.stages?.[stageId];
+    for(const id of parentPath){const parent=(list||[]).find(item=>String(item.id)===String(id));list=parent?.children}
+    return Array.isArray(list)?list:null
+  }
+  function mmSource(state,node){
+    const source=node?.source;if(!source)return null;
+    const owner=source.noteId?(state.notes||[]).find(item=>String(item.id)===String(source.noteId)):(state.projects||[]).find(item=>String(item.id)===String(source.projectId));
+    if(node.type==="library-note")return owner?{owner,target:owner}:null;
+    if(node.type==="memo"){const target=(owner?.memos||[]).find(item=>String(item.id)===String(source.memoId));return target?{owner,target}:null}
+    if(node.type==="block"){
+      const unit=owner?.kind==="long"?(owner.episodes||[]).find(item=>String(item.id)===String(source.episodeId)):owner;
+      const path=source.path||[],list=mmBlockList(unit,source.stageId,path.slice(0,-1)),target=(list||[]).find(item=>String(item.id)===String(path.at(-1)));
+      return target?{owner,unit,list,target}:null
     }
-    const all=[...groups,...nodes],minX=Math.min(...all.map(item=>Number(item.x)||0)),minY=Math.min(...all.map(item=>Number(item.y)||0));
-    const maxX=Math.max(...all.map(item=>(Number(item.x)||0)+(Number(item.w)||220))),maxY=Math.max(...all.map(item=>(Number(item.y)||0)+(Number(item.h)||130)));
-    const scale=.62,pad=28,width=Math.max(320,(maxX-minX)*scale+pad*2),height=Math.max(260,(maxY-minY)*scale+pad*2);
-    canvas.style.width=`${width}px`;
-    canvas.style.height=`${height}px`;
-    edgesHost.setAttribute("width",String(width));
-    edgesHost.setAttribute("height",String(height));
-    edgesHost.setAttribute("viewBox",`0 0 ${width} ${height}`);
-
-    const positions=new Map(),position=item=>{
-      const x=(Number(item.x||0)-minX)*scale+pad,y=(Number(item.y||0)-minY)*scale+pad,w=Math.max(96,Number(item.w||220)*scale),h=Math.max(58,Number(item.h||130)*scale);
-      return {x,y,w,h,cx:x+w/2,cy:y+h/2}
+    return owner?{owner,target:owner}:null
+  }
+  function mmDisplay(node,state){
+    const resolved=mmSource(state,node);if(!resolved)return node;
+    if(node.type==="block")return {...node,title:resolved.target.title||"제목 없는 블록",text:resolved.target.type==="script"?(resolved.target.scriptBlocks||[]).map(line=>line.text||"").join("\n"):resolved.target.summary||""};
+    if(node.type==="memo")return {...node,text:resolved.target.text||"",title:(resolved.target.text||"").split("\n")[0]||"메모"};
+    if(node.type==="library-note"||node.type==="project")return {...node,title:resolved.owner.title};
+    if(node.type==="episode"){const episode=(resolved.owner.episodes||[]).find(item=>String(item.id)===String(node.source.episodeId));return episode?{...node,title:episode.title,text:episode.subtitle||""}:node}
+    if(node.type==="character"){const character=(resolved.owner.characters||[]).find(item=>String(item.id)===String(node.source.characterId));return character?{...node,title:character.name,text:(character.fields||[]).map(field=>[field.label,field.value].filter(Boolean).join(": ")).join(" · ")}:node}
+    if(node.type==="resource"){const resource=(resolved.owner.resources||[]).find(item=>String(item.id)===String(node.source.resourceId));return resource?{...node,title:resource.name,text:resource.type||"파일"}:node}
+    if(node.type==="stage"){
+      const unit=resolved.owner.kind==="long"?(resolved.owner.episodes||[]).find(item=>String(item.id)===String(node.source.episodeId)):resolved.owner;
+      const stage=(unit?.stageDefs||[]).find(item=>String(item.id)===String(node.source.stageId));return stage?{...node,title:stage.name,text:stage.hint||""}:node
+    }
+    return node
+  }
+  async function mmCloneImageAsset(node,mapId){
+    if(node.type!=="image"||!node.assetId)return;
+    try{
+      const record=await assetRepository.get(node.assetId);if(!record?.blob){node.assetOwned=false;return}
+      const id=uid(),sha=record.contentSha256||await googleDrive.sha256Hex(await record.blob.arrayBuffer());
+      await assetRepository.put({id,ownerId:`mindmap:${mapId}`,blob:record.blob,mimeType:record.mimeType||record.blob.type,byteSize:record.byteSize||record.blob.size,sourceSha256:record.sourceSha256||sha,contentSha256:sha,quality:record.quality||"balanced",width:record.width,height:record.height,uploadState:"pending",thumbnail:record.thumbnail||null});
+      node.assetId=id;node.assetOwned=true;return record
+    }catch(error){node.assetOwned=false;logDiagnostic("warn","ASSET","이미지를 복사하지 못해 원본 이미지 연결을 유지합니다.",error)}
+  }
+  // Same widths, gaps, section order and span rules as the Windows grid layout.
+  function mmGrid(map){
+    const columns=[2,3,4].includes(Number(map.sortColumns))?Number(map.sortColumns):3,colW=240,gap=24,pad=18,head=46,left=120,top=100,board=columns*colW+(columns-1)*gap;
+    const groups=map.groups||[],nodes=map.nodes||[],ids=new Set(groups.map(item=>String(item.id)));
+    const order=(a,b)=>{
+      const ao=a.gridLayout?.order,bo=b.gridLayout?.order,af=ao!=null&&Number.isFinite(Number(ao)),bf=bo!=null&&Number.isFinite(Number(bo));
+      if(af&&bf&&Number(ao)!==Number(bo))return Number(ao)-Number(bo);if(af!==bf)return af?-1:1;
+      const ar=a.freeLayout||mmRect(a),br=b.freeLayout||mmRect(b);return ar.y-br.y||ar.x-br.x||String(a.id).localeCompare(String(b.id))
     };
-    for(const group of groups){
-      const pos=position(group),box=element("div","mindmap-readonly-group");
-      Object.assign(box.style,{left:`${pos.x}px`,top:`${pos.y}px`,width:`${pos.w}px`,height:`${pos.h}px`});
-      if(group.color)box.style.setProperty("--node-color",safeColor(group.color,"#CBB8FF"));
-      box.append(element("strong","",group.title||"그룹"));
-      nodesHost.append(box)
-    }
     for(const node of nodes){
-      const pos=position(node),box=element("article","mindmap-readonly-node");
-      positions.set(String(node.id||""),pos);
-      Object.assign(box.style,{left:`${pos.x}px`,top:`${pos.y}px`,width:`${pos.w}px`,minHeight:`${pos.h}px`});
-      if(node.nodeColor||node.color){
-        const nodeColor=safeColor(node.nodeColor||node.color,"");
-        if(nodeColor)box.style.setProperty("--node-color",nodeColor)
+      node.gridLayout={...mmRect(node),...node.gridLayout};
+      if(node.gridLayout.groupId&&!ids.has(String(node.gridLayout.groupId)))node.gridLayout.groupId=null
+    }
+    for(const group of groups)group.gridLayout={...mmRect(group),...group.gridLayout};
+    let cursor=top;
+    const place=(node,x,y,w)=>{node.x=x;node.y=y;node.w=w;node.h=Math.max(90,mmNumber(node.gridLayout.h,130));Object.assign(node.gridLayout,mmRect(node))};
+    const layoutRows=(items,startY)=>{
+      let y=startY,column=0,rowHeight=0,used=false;
+      for(const node of items.sort(order)){
+        const span=Math.min(columns,mmNumber(node.gridLayout.w,240)>=360?2:1),savedX=Number(node.gridLayout.x),preferred=Number.isFinite(savedX)?Math.max(0,Math.min(columns-span,Math.round((savedX-left-pad)/(colW+gap)))):column;
+        if(column>0&&(preferred<column||preferred+span>columns)){y+=rowHeight+gap;column=0;rowHeight=0}
+        column=Math.max(column,preferred);if(column+span>columns){y+=rowHeight+gap;column=preferred;rowHeight=0}
+        place(node,left+pad+column*(colW+gap),y,span*colW+(span-1)*gap);used=true;rowHeight=Math.max(rowHeight,node.h);column+=span;
+        if(column>=columns){y+=rowHeight+gap;column=0;rowHeight=0}
       }
-      if(node.type==="image"&&node.assetId){
-        box.classList.add("image-node");
-        box.style.height=`${pos.h}px`;
-        const image=element("img","mindmap-readonly-image");
-        image.alt=String(node.title||node.assetName||"마인드맵 이미지");
-        image.hidden=true;
-        const placeholder=element("span","mindmap-image-placeholder","이미지 불러오는 중");
-        box.append(image,placeholder);
-        hydrateAssetImage(image,node.assetId).then(loaded=>{
-          if(!box.isConnected)return;
-          image.hidden=!loaded;
-          placeholder.textContent=loaded?"":String(node.assetName||node.title||"이미지를 불러오지 못했습니다.");
-          placeholder.hidden=loaded
-        }).catch(error=>logDiagnostic("warn","ASSET","마인드맵 이미지를 표시하지 못했습니다.",error))
+      return {bottom:!used?startY:column>0?y+rowHeight:y-gap,used}
+    };
+    // Top-level nodes form rows; a group starts a separate full-width section.
+    let pending=[];
+    const flush=()=>{if(pending.length){cursor=layoutRows(pending,cursor).bottom+gap;pending=[]}};
+    const topItems=[...groups,...nodes.filter(item=>!item.gridLayout.groupId)].sort(order);
+    topItems.forEach((item,index)=>{
+      item.gridLayout.order=index;
+      if(nodes.includes(item)){pending.push(item);return}
+      flush();const members=nodes.filter(node=>String(node.gridLayout.groupId||"")===String(item.id)).sort(order);members.forEach((node,i)=>node.gridLayout.order=i);
+      const placed=layoutRows(members,cursor+head+pad),bottom=placed.used?placed.bottom:cursor+head+pad+64;Object.assign(item,{x:left,y:cursor,w:board+pad*2,h:Math.max(150,bottom-cursor+pad)});Object.assign(item.gridLayout,mmRect(item));cursor=item.y+item.h+64
+    });flush()
+  }
+  function mmError(error){
+    mmStatus(String(error?.message||"").includes("mobile-sync-readonly")?"다른 기기에서 편집 중입니다. 잠시 후 다시 시도해 주세요.":String(error?.message||"").startsWith("mm-")?"편집 중 데이터가 바뀌었습니다. 최신 내용을 확인하고 다시 시도해 주세요.":"저장하지 못했습니다. 다시 시도해 주세요.");
+    logDiagnostic("warn","MINDMAP","모바일 마인드맵 편집을 저장하지 못했습니다.",error)
+  }
+  function mmStatus(message){const host=$("#mmStatus");if(host)host.textContent=message}
+  function mmCurrent(){return (snapshot().mindmaps||[]).find(item=>String(item.id)===phoneMap?.id)}
+  async function mmWrite(change,{expected=null,history=true,undoing=false}={}){
+    const session=phoneMap;if(!session||session.busy)return false;
+    session.busy=true;mmTools();
+    try{
+      const state=snapshot(),map=(state.mindmaps||[]).find(item=>String(item.id)===session.id);if(!map)throw new Error("mm-missing");
+      if(expected&&mmSignature(map)!==expected)throw new Error("mm-concurrent-change");
+      if(!undoing&&session.undo.length&&session.undo.at(-1).after!==mmSignature(map))session.undo=[];
+      const before=clone(map);await change(map,state);
+      if(mmSignature(map)===mmSignature(before))return true;
+      map.updatedAt=new Date().toISOString();await repository.replaceState(state);
+      const persisted=(snapshot().mindmaps||[]).find(row=>String(row.id)===session.id);
+      if(history&&persisted&&mmSignature(persisted)===mmSignature(map)){session.undo.push({before,after:mmSignature(persisted)});if(session.undo.length>30)session.undo.shift()}
+      else if(!undoing)session.undo=[];
+      if(phoneMap===session&&persisted){session.map=clone(persisted);mmDraw(persisted);mmStatus("저장됨")}
+      return true
+    }catch(error){if(phoneMap===session){const latest=mmCurrent();if(latest)mmDraw(latest);mmError(error)}return false}
+    finally{session.busy=false;if(phoneMap===session)mmTools()}
+  }
+  function mmBuild(){
+    if($("#mmToolbar"))return;
+    const body=$(".mindmap-mobile-body"),bar=element("div","mm-toolbar");bar.id="mmToolbar";
+    bar.innerHTML='<button type="button" data-mm-action="layout" aria-pressed="false">배치 편집</button><button type="button" data-mm-action="add">＋ 추가</button><button type="button" data-mm-action="fit" aria-label="전체 보기">전체</button><button type="button" data-mm-action="zoom-out" aria-label="축소">−</button><button type="button" data-mm-action="zoom-in" aria-label="확대">＋</button>';
+    const status=element("p","mm-status","드래그하여 화면 이동 · 두 손가락으로 확대");status.id="mmStatus";status.setAttribute("role","status");
+    const tools=element("div","mm-tools");tools.id="mmTools";tools.setAttribute("aria-label","선택 항목 도구");
+    body.prepend(bar,status);body.append(tools);
+    bar.addEventListener("click",event=>mmAction(event.target.closest("[data-mm-action]")?.dataset.mmAction));
+    tools.addEventListener("click",event=>mmAction(event.target.closest("[data-mm-action]")?.dataset.mmAction));
+    const surface=$("#mindmapReaderScroll");surface.tabIndex=0;surface.setAttribute("aria-label","마인드맵. 드래그로 이동, 두 손가락으로 확대");
+    surface.addEventListener("pointerdown",mmDown);surface.addEventListener("pointermove",mmMove);surface.addEventListener("pointerup",mmUp);surface.addEventListener("pointercancel",mmCancel);surface.addEventListener("lostpointercapture",event=>{if(phoneMap?.pointers.has(event.pointerId))mmCancel()});
+    surface.addEventListener("contextmenu",event=>event.preventDefault());
+    surface.addEventListener("wheel",event=>{if(!phoneMap)return;event.preventDefault();if(event.ctrlKey||event.metaKey)mmZoom(phoneMap.view.z*Math.exp(-event.deltaY*.005),event.clientX,event.clientY);else{phoneMap.view.x-=event.deltaX;phoneMap.view.y-=event.deltaY;mmTransform()}},{passive:false});
+    surface.addEventListener("keydown",event=>{const item=event.target.closest("[data-mm-id]");if(event.key==="Enter"&&item){event.preventDefault();mmSelect(item.dataset.mmId)}});
+    window.addEventListener("resize",()=>{if(phoneMap&&!mindmapReaderScreen.hidden)mmTransform()});
+    document.addEventListener("visibilitychange",()=>{if(document.hidden)mmCancel()});
+    backButton.addEventListener("click",event=>{if(mindmapReaderScreen.hidden||!phoneMap)return;if(phoneMap.panel){event.stopImmediatePropagation();mmClosePanel()}else if(phoneMap.layout){event.stopImmediatePropagation();mmSetLayout(false)}},true)
+  }
+  function mmTools(){
+    const s=phoneMap;if(!s)return;const map=mmCurrent()||s.map,item=mmFind(map,s.selected),host=$("#mmTools");if(!host)return;
+    const button=(action,label)=>`<button type="button" data-mm-action="${action}">${label}</button>`;
+    host.innerHTML=(item?button("focus","선택 보기")+(s.layout?button("move","이동")+button("resize",map.layoutMode==="grid"&&!(map.nodes||[]).includes(item)?"그룹 크기 자동":"크기")+button("connect","연결"):button("edit","내용 편집"))+button("menu","메뉴"):"")+(s.layout?button("undo","되돌리기"):"");
+    host.hidden=!host.childElementCount;mindmapReaderScreen.classList.toggle("mm-has-selection",Boolean(item));
+    host.querySelectorAll("button").forEach(button=>{button.disabled=s.busy||(button.dataset.mmAction==="undo"&&(!s.undo.length||s.undo.at(-1).after!==mmSignature(map)))||(button.dataset.mmAction==="resize"&&map.layoutMode==="grid"&&(map.groups||[]).includes(item));button.setAttribute("aria-pressed",String(button.dataset.mmAction===s.tool))});
+    const toggle=$("[data-mm-action=layout]");toggle.textContent=s.layout?"배치 완료":"배치 편집";toggle.setAttribute("aria-pressed",String(s.layout));toggle.disabled=s.busy;
+    $("[data-mm-action=add]").disabled=s.busy;mindmapReaderScreen.classList.toggle("mm-layout-editing",s.layout)
+  }
+  function mmTransform(){
+    const v=phoneMap?.view;if(!v)return;$("#mindmapReaderCanvas").style.transform=`translate(${v.x}px,${v.y}px) scale(${v.z})`;$("#mindmapReaderScroll").style.setProperty("--mm-grid-size",`${24*v.z}px`);$("#mindmapReaderScroll").style.setProperty("--mm-handle-size",`${44/v.z}px`);$("#mindmapReaderScroll").style.setProperty("--mm-handle-font",`${24/v.z}px`)
+  }
+  function mmZoom(zoom,clientX,clientY){
+    const s=phoneMap,rect=$("#mindmapReaderScroll").getBoundingClientRect(),v=s.view,z=Math.max(.25,Math.min(2.5,zoom)),x=clientX==null?rect.width/2:clientX-rect.left,y=clientY==null?rect.height/2:clientY-rect.top;
+    v.x=x-(x-v.x)*z/v.z;v.y=y-(y-v.y)*z/v.z;v.z=z;mmTransform()
+  }
+  function mmFit(item=null){
+    const all=item?[item]:mmItems(phoneMap.map),rect=$("#mindmapReaderScroll").getBoundingClientRect(),w=rect.width||320,h=rect.height||420;
+    if(!all.length){phoneMap.view={x:30,y:30,z:1};mmTransform();return}
+    const boxes=all.map(mmRect),x=Math.min(...boxes.map(r=>r.x)),y=Math.min(...boxes.map(r=>r.y)),right=Math.max(...boxes.map(r=>r.x+r.w)),bottom=Math.max(...boxes.map(r=>r.y+r.h)),z=Math.max(.25,Math.min(item?1.25:1,(w-48)/(right-x),(h-48)/(bottom-y)));
+    phoneMap.view={x:(w-(right-x)*z)/2-x*z,y:(h-(bottom-y)*z)/2-y*z,z};mmTransform()
+  }
+  function mmDraw(map,{geometryOnly=false}={}){
+    const s=phoneMap;if(!s)return;s.map=clone(map);if(s.selected&&!mmFind(map,s.selected))s.selected="";
+    const nodesHost=$("#mindmapReaderNodes"),edgesHost=$("#mindmapReaderEdges"),state=geometryOnly?null:snapshot(),rendered=geometryOnly?new Map([...nodesHost.children].map(box=>[box.dataset.mmId,box])):null;if(!geometryOnly)nodesHost.replaceChildren();edgesHost.replaceChildren();
+    $("#mindmapReaderTitle").textContent=map.title||"제목 없는 마인드맵";$("#mindmapReaderSubtitle").textContent=map.subtitle||"";$("#mindmapReaderSubtitle").hidden=!map.subtitle;
+    const groups=map.groups||[],nodes=map.nodes||[],positions=new Map();
+    for(const raw of [...groups,...nodes]){
+      const group=groups.includes(raw),item=geometryOnly||group?raw:mmDisplay(raw,state),r=mmRect(raw),box=geometryOnly?rendered.get(String(raw.id)):element(group?"div":"article",group?"mindmap-readonly-group":"mindmap-readonly-node");if(!box)continue;box.dataset.mmId=String(raw.id);box.tabIndex=0;box.setAttribute("role","button");box.setAttribute("aria-label",item.title||item.text||"노드");box.setAttribute("aria-pressed",String(s.selected===String(raw.id)));box.classList.toggle("mm-selected",s.selected===String(raw.id));
+      Object.assign(box.style,{left:`${r.x}px`,top:`${r.y}px`,width:`${r.w}px`,height:`${r.h}px`});positions.set(String(raw.id),r);
+      if(geometryOnly)continue;
+      if(raw.nodeColor||raw.color)box.style.setProperty("--node-color",safeColor(raw.nodeColor||raw.color,"#CBB8FF"));
+      if(item.type==="image"&&item.assetId){
+        box.classList.add("image-node");const image=element("img","mindmap-readonly-image");image.alt=item.title||item.assetName||"이미지";image.draggable=false;const placeholder=element("span","mindmap-image-placeholder","이미지 불러오는 중");box.append(image,placeholder);
+        hydrateAssetImage(image,item.assetId).then(loaded=>{if(box.isConnected){image.hidden=!loaded;placeholder.hidden=loaded;placeholder.textContent=loaded?"":item.assetName||"이미지를 불러오지 못했습니다."}}).catch(error=>logDiagnostic("warn","ASSET","마인드맵 이미지 표시 실패",error))
       }else{
-        const kind=element("span","mindmap-node-kind",String(node.type||"노드"));
-        const label=element("strong","",node.title||node.text||node.assetName||"노드");
-        box.append(kind,label);
-        if(node.title&&node.text)box.append(element("p","",node.text))
+        if(!group)box.append(element("span","mindmap-node-kind",({block:"블록",note:"메모",memo:"원본 메모","library-note":"노트",project:"작품",episode:"화",stage:"파트",character:"캐릭터",resource:"자료"})[item.type]||"노드"));
+        box.append(element("strong","",item.title||item.text||"그룹"));if(!group&&item.title&&item.text)box.append(element("p","",item.text))
       }
+      if(s.layout&&s.tool==="resize"&&s.selected===String(raw.id)&&!(group&&map.layoutMode==="grid")){const handle=element("span","mm-resize","↘");handle.dataset.mmResize="";handle.setAttribute("aria-label","크기 조정 핸들");box.append(handle)}
       nodesHost.append(box)
     }
-    for(const edge of mindmap.edges||[]){
-      const from=positions.get(String(edge.from||"")),to=positions.get(String(edge.to||""));
-      if(!from||!to)continue;
-      const line=document.createElementNS("http://www.w3.org/2000/svg","line");
-      line.setAttribute("x1",String(from.cx));line.setAttribute("y1",String(from.cy));line.setAttribute("x2",String(to.cx));line.setAttribute("y2",String(to.cy));
-      line.setAttribute("class","mindmap-readonly-edge");
-      if(edge.color){
-        const edgeColor=safeColor(edge.color,"");
-        if(edgeColor)line.setAttribute("style",`stroke:${edgeColor}`)
+    for(const edge of map.edges||[]){
+      const a=positions.get(String(edge.from)),b=positions.get(String(edge.to));if(!a||!b)continue;
+      const ac={x:a.x+a.w/2,y:a.y+a.h/2},bc={x:b.x+b.w/2,y:b.y+b.h/2},dx=bc.x-ac.x,dy=bc.y-ac.y;
+      const border=(center,r,sign)=>{const factor=1/Math.max(Math.abs(dx)/(r.w/2),Math.abs(dy)/(r.h/2),1);return {x:center.x+dx*factor*sign,y:center.y+dy*factor*sign}};
+      const from=border(ac,a,1),to=border(bc,b,-1),line=document.createElementNS("http://www.w3.org/2000/svg","line");for(const [name,value] of Object.entries({x1:from.x,y1:from.y,x2:to.x,y2:to.y}))line.setAttribute(name,value);line.setAttribute("class","mindmap-readonly-edge");line.style.stroke=safeColor(edge.color,"var(--ui-accent-strong)");edgesHost.append(line);
+      if(edge.label){const label=document.createElementNS("http://www.w3.org/2000/svg","text");label.setAttribute("x",(from.x+to.x)/2);label.setAttribute("y",(from.y+to.y)/2-8);label.setAttribute("text-anchor","middle");label.setAttribute("class","mm-edge-label");label.textContent=edge.label;edgesHost.append(label)}
+    }
+    if(!nodes.length&&!groups.length)nodesHost.append(element("div","empty-mindmap","＋ 추가로 첫 노드를 만들어 보세요."));mmTransform();if(!geometryOnly)mmTools()
+  }
+  function renderMindmap(map){
+    mmBuild();
+    if(!phoneMap||phoneMap.id!==String(map.id)){
+      mmCancel();const restored=mindmapViewReturn?.id===String(map.id)?mindmapViewReturn:null;mindmapViewReturn=null;
+      phoneMap={id:String(map.id),map:clone(map),view:restored?.view||{x:30,y:30,z:.75},selected:restored?.selected||"",layout:false,tool:"move",pointers:new Map(),gesture:null,undo:[],busy:false,panel:null};
+      mmDraw(map);if(!restored)requestAnimationFrame(()=>{if(phoneMap?.id===String(map.id)&&!mindmapReaderScreen.hidden)mmFit()})
+    }else{mmCancel();mmDraw(map)}
+  }
+
+  function mmSetLayout(enabled){
+    mmCancel();phoneMap.layout=enabled;phoneMap.tool="move";mmDraw(mmCurrent()||phoneMap.map);mmStatus(enabled?"배치 편집 중 · 노드는 이동, 빈 공간은 화면 이동":"보기 모드 · 노드 위치가 잠겼습니다.")
+  }
+  function mmSelect(id){
+    const s=phoneMap;if(s.layout&&s.tool==="connect"&&s.selected&&s.selected!==id){
+      const from=s.selected;s.tool="move";mmWrite(map=>{map.edges=map.edges||[];if(!map.edges.some(edge=>edge.from===from&&edge.to===id||edge.from===id&&edge.to===from))map.edges.push({id:uid(),from,to:id,label:"",color:""})});return
+    }
+    s.selected=id;mmDraw(s.map);mmStatus(s.layout&&s.tool==="connect"?"연결할 대상 노드나 그룹을 누르세요.":s.layout?"노드를 드래그하여 이동하세요.":"내용 편집이나 메뉴를 선택하세요.")
+  }
+  function mmDown(event){
+    const s=phoneMap;if(!s||s.panel||event.button>0||s.busy)return;event.preventDefault();const surface=$("#mindmapReaderScroll"),r=surface.getBoundingClientRect(),point={x:event.clientX-r.left,y:event.clientY-r.top};s.pointers.set(event.pointerId,point);surface.setPointerCapture?.(event.pointerId);
+    if(s.pointers.size===2){
+      if(s.gesture?.preview)mmDraw(mmCurrent()||s.map);
+      const [a,b]=[...s.pointers.values()],center={x:(a.x+b.x)/2,y:(a.y+b.y)/2};s.gesture={kind:"pinch",distance:Math.hypot(a.x-b.x,a.y-b.y),center,view:{...s.view}};return
+    }
+    if(s.pointers.size>2)return;
+    const id=event.target.closest("[data-mm-id]")?.dataset.mmId||"",item=mmFind(s.map,id),resize=event.target.closest("[data-mm-resize]");
+    s.gesture={kind:s.layout&&item&&s.tool!=="connect"?(resize?"resize":"move"):"pan",id,start:point,view:{...s.view},baseline:clone(mmCurrent()||s.map),moved:false,preview:null,imageRatio:(event.target.closest("[data-mm-id]")?.querySelector("img")?.naturalWidth||0)/(event.target.closest("[data-mm-id]")?.querySelector("img")?.naturalHeight||1)};
+    if(s.layout&&item&&s.tool!=="connect"){s.selected=id;mmDraw(s.map)}
+  }
+  function mmMove(event){
+    const s=phoneMap,g=s?.gesture;if(!g||!s.pointers.has(event.pointerId))return;event.preventDefault();const r=$("#mindmapReaderScroll").getBoundingClientRect(),p={x:event.clientX-r.left,y:event.clientY-r.top};s.pointers.set(event.pointerId,p);
+    if(g.kind==="pinch"){
+      if(s.pointers.size!==2)return;const [a,b]=[...s.pointers.values()],center={x:(a.x+b.x)/2,y:(a.y+b.y)/2},z=Math.max(.25,Math.min(2.5,g.view.z*Math.hypot(a.x-b.x,a.y-b.y)/Math.max(1,g.distance)));s.view={x:center.x-(g.center.x-g.view.x)*z/g.view.z,y:center.y-(g.center.y-g.view.y)*z/g.view.z,z};mmTransform();return
+    }
+    const dx=p.x-g.start.x,dy=p.y-g.start.y;if(!g.moved&&Math.hypot(dx,dy)<8)return;g.moved=true;
+    if(g.kind==="pan"){s.view.x=g.view.x+dx;s.view.y=g.view.y+dy;mmTransform();return}
+    const map=clone(g.baseline),item=mmFind(map,g.id);if(!item)return;const original=mmFind(g.baseline,g.id),group=(map.groups||[]).includes(item),snap=value=>map.snapEnabled?Math.round(value/30)*30:Math.round(value);
+    if(g.kind==="resize"){
+      if(group&&map.layoutMode==="grid")return;
+      item.w=Math.max(group?230:150,snap(mmNumber(original.w,220)+dx/s.view.z));item.h=Math.max(group?150:90,snap(mmNumber(original.h,130)+dy/s.view.z));
+      const imageRatio=g.imageRatio||mmNumber(original.w,220)/Math.max(1,mmNumber(original.h,130)-34);
+      if(item.type==="image")item.h=Math.max(90,34+item.w/imageRatio);
+      if(map.layoutMode==="grid"){item.gridLayout={...item.gridLayout,w:item.w,h:item.h};mmGrid(map);if(item.type==="image"){item.h=Math.max(90,34+item.w/imageRatio);item.gridLayout.h=item.h}}else item.freeLayout=mmRect(item)
+    }else if(map.layoutMode!=="grid"){
+      item.x=snap(mmNumber(original.x)+dx/s.view.z);item.y=snap(mmNumber(original.y)+dy/s.view.z);item.freeLayout=mmRect(item);
+      if(group){const bounds=mmRect(original),delta={x:item.x-bounds.x,y:item.y-bounds.y};for(const member of mmItems(map)){if(member.id===item.id)continue;const rr=mmRect(member),cx=rr.x+rr.w/2,cy=rr.y+rr.h/2;if(cx>=bounds.x&&cx<=bounds.x+bounds.w&&cy>=bounds.y&&cy<=bounds.y+bounds.h){member.x=rr.x+delta.x;member.y=rr.y+delta.y;member.freeLayout=mmRect(member)}}}
+    }else{
+      const x=(p.x-s.view.x)/s.view.z,y=(p.y-s.view.y)/s.view.z,targetGroup=group?null:(map.groups||[]).find(row=>x>=row.x&&x<=row.x+row.w&&y>=row.y&&y<=row.y+row.h),scope=targetGroup?String(targetGroup.id):null;
+      item.gridLayout={...item.gridLayout};if(!group)item.gridLayout.groupId=scope;
+      const peers=(scope?(map.nodes||[]).filter(row=>row.id!==item.id&&String(row.gridLayout?.groupId||"")===scope):[...(map.groups||[]),...(map.nodes||[]).filter(row=>!row.gridLayout?.groupId)]).filter(row=>row.id!==item.id).sort((a,b)=>mmNumber(a.gridLayout?.order)-mmNumber(b.gridLayout?.order));
+      let index=peers.findIndex(row=>y<row.y+row.h/2&&((map.groups||[]).includes(row)||y<row.y||x<row.x+row.w/2));if(index<0)index=peers.length;peers.splice(index,0,item);peers.forEach((row,i)=>row.gridLayout={...row.gridLayout,order:i});item.gridLayout.x=120+18+Math.max(0,Math.round((x-138)/264))*264;mmGrid(map)
+    }
+    g.preview=map;$(".mm-insertion")?.remove();mmDraw(map,{geometryOnly:true});if(map.layoutMode==="grid"){const marker=element("div","mm-insertion");Object.assign(marker.style,{left:`${item.x}px`,top:`${item.y-6}px`,width:`${item.w}px`});$("#mindmapReaderNodes").append(marker)}
+  }
+  function mmUp(event){
+    const s=phoneMap,g=s?.gesture;if(!g||!s.pointers.has(event.pointerId))return;s.pointers.delete(event.pointerId);
+    if(g.kind==="pinch"){if(s.pointers.size>=2){const [a,b]=[...s.pointers.values()];s.gesture={kind:"pinch",distance:Math.hypot(a.x-b.x,a.y-b.y),center:{x:(a.x+b.x)/2,y:(a.y+b.y)/2},view:{...s.view}};return}if(s.pointers.size){s.gesture={kind:"pan",id:"",start:[...s.pointers.values()][0],view:{...s.view},baseline:clone(mmCurrent()||s.map),moved:true};return}s.gesture=null;return}
+    s.gesture=null;
+    if(g.moved&&g.preview){const preview=g.preview;mmWrite(map=>{map.nodes=preview.nodes;map.groups=preview.groups},{expected:mmSignature(g.baseline)})}
+    else if(!g.moved)mmSelect(g.id);
+  }
+  function mmCancel(){
+    const s=phoneMap;if(!s)return;const hadPreview=s.gesture?.preview;s.gesture=null;s.pointers.clear();if(hadPreview){const latest=mmCurrent();if(latest)mmDraw(latest)}
+  }
+  function mmClosePanel(){if(phoneMap?.panel){phoneMap.panel.remove();phoneMap.panel=null;$("#mindmapReaderScroll").focus({preventScroll:true})}}
+  function mmPanel(title){
+    mmCancel();mmClosePanel();const panel=element("section","mm-panel"),header=element("header","mm-panel-head"),back=element("button","","돌아가기"),heading=element("h3","",title),body=element("div","mm-panel-body");back.type="button";back.onclick=mmClosePanel;header.append(back,heading);panel.append(header,body);panel.setAttribute("role","dialog");panel.setAttribute("aria-modal","true");panel.setAttribute("aria-label",title);panel.tabIndex=-1;panel.addEventListener("keydown",event=>{if(event.key==="Escape"){event.preventDefault();mmClosePanel()}if(event.key==="Tab"){const fields=[...panel.querySelectorAll('button:not(:disabled),input,textarea,select')];if(event.shiftKey&&document.activeElement===fields[0]){event.preventDefault();fields.at(-1)?.focus()}else if(!event.shiftKey&&document.activeElement===fields.at(-1)){event.preventDefault();fields[0]?.focus()}}});mindmapReaderScreen.append(panel);phoneMap.panel=panel;requestAnimationFrame(()=>back.focus());return body
+  }
+  function mmButton(host,label,action){const button=element("button","mm-panel-action",label);button.type="button";button.onclick=action;host.append(button);return button}
+  function mmField(host,label,value,multiline=false){const wrap=element("label","mm-field"),input=element(multiline?"textarea":"input","");input.value=value||"";wrap.append(element("span","",label),input);host.append(wrap);return input}
+  function mmEdit(){
+    const item=mmFind(mmCurrent(),phoneMap.selected);if(!item)return;
+    if(item.source&&item.type==="block"){
+      const resolved=mmSource(snapshot(),item);if(!resolved){mmStatus("연결된 원본 블록이 없습니다.");return}
+      mindmapBlockReturn={id:phoneMap.id,folder:activeFolderId};activeDocumentType="project";activeDocumentId=String(resolved.owner.id);activeEpisodeId=String(item.source.episodeId||"");
+      openMobileBlockEditor(item.source.stageId,resolved.list.indexOf(resolved.target),resolved.target.type,item.source.path?.slice(0,-1)||[]);return
+    }
+    if(item.source&&!["memo","library-note"].includes(item.type)){const source=mmSource(snapshot(),item);if(source){mindmapViewReturn={id:phoneMap.id,view:{...phoneMap.view},selected:phoneMap.selected};openDocument(item.source.noteId?"note":"project",source.owner.id)}else mmStatus("연결된 원본이 없습니다.");return}
+    if(item.type==="library-note"&&item.source){mindmapViewReturn={id:phoneMap.id,view:{...phoneMap.view},selected:phoneMap.selected};openDocument("note",item.source.noteId);return}
+    const baseline=clone(item),resolved=mmSource(snapshot(),item),body=mmPanel("내용 편집"),title=mmField(body,item.source&&item.type==="memo"?"제목 (내용 첫 줄)":"제목",item.title),text=item.type!=="image"?mmField(body,item.source?"원본 메모 내용":"내용",resolved?.target?.text??item.text,true):null;
+    if(item.source&&item.type==="memo"){title.readOnly=true;title.setAttribute("aria-label","제목은 내용의 첫 줄에서 정해집니다.")}
+    let tags=null,memos=null;
+    if(item.type==="block"){tags=mmField(body,"태그 (쉼표로 구분)",(item.tags||[]).join(", "));memos=mmField(body,"메모 (빈 줄로 구분)",(item.memos||[]).map(row=>row.text).join("\n\n"),true)}
+    const save=mmButton(body,"저장",async()=>{save.disabled=true;const ok=await mmWrite((map,state)=>{
+      const target=mmFind(map,baseline.id);if(!target||mmSignature(target)!==mmSignature(baseline))throw new Error("mm-node-changed");target.title=title.value; if(text)target.text=text.value;
+      if(item.source&&item.type==="memo"){const current=mmSource(state,target);if(!current||mmSignature(current.target)!==mmSignature(resolved.target))throw new Error("mm-source-changed");current.target.text=text.value;current.target.textHtml=mmTextHtml(text.value);current.target.updatedAt=current.owner.updatedAt=new Date().toISOString();target.title=text.value.split("\n")[0].slice(0,40)||"메모"}
+      if(tags){target.tags=[...new Set(tags.value.split(/[,\n]/).map(value=>value.trim().replace(/^#/,"")).filter(Boolean))];target.memos=memos.value.split(/\n\s*\n/).map(value=>value.trim()).filter(Boolean).map((value,index)=>({...target.memos?.[index],id:target.memos?.[index]?.id||uid(),text:value,...(target.memos?.[index]?.text===value?{}:{textHtml:mmTextHtml(value)}),updatedAt:new Date().toISOString()}))}
+    },{history:!item.source});if(ok)mmClosePanel();else{save.disabled=false;body.querySelector(".mm-form-error")?.remove();const error=element("p","mm-form-error",$("#mmStatus").textContent);error.setAttribute("role","alert");body.prepend(error)}});save.classList.add("mm-save");body.previousElementSibling.append(save)
+  }
+  function mmMenu(){
+    const map=mmCurrent(),item=mmFind(map,phoneMap.selected);if(!item)return;const body=mmPanel("노드 메뉴");mmButton(body,"내용 편집",()=>{mmClosePanel();mmEdit()});
+    const color=mmField(body,"색상",safeColor(item.nodeColor||item.color,"#CBB8FF"));color.type="color";
+    mmButton(body,"색상 적용",async()=>{if(await mmWrite(map=>{const target=mmFind(map,item.id);if(!target)throw new Error("mm-missing");if((map.groups||[]).includes(target))target.color=color.value;else target.nodeColor=color.value}))mmClosePanel()});
+    mmButton(body,"복제",async()=>{
+      let selected="";
+      if(await mmWrite(async map=>{
+        const current=mmFind(map,item.id);if(!current)throw new Error("mm-missing");const group=(map.groups||[]).includes(current),bounds=mmRect(current);
+        const members=group?mmItems(map).filter(member=>{if(member.id===current.id)return false;if(map.layoutMode==="grid")return (map.nodes||[]).includes(member)&&String(member.gridLayout?.groupId||"")===String(current.id);const r=mmRect(member);return r.x+r.w/2>=bounds.x&&r.x+r.w/2<=bounds.x+bounds.w&&r.y+r.h/2>=bounds.y&&r.y+r.h/2<=bounds.y+bounds.h}):[];
+        const copies=[current,...members].map(source=>({source,copy:clone(source)})),ids=new Map(copies.map(({source,copy})=>{copy.id=uid();return [String(source.id),copy.id]}));selected=ids.get(String(current.id));
+        for(const {source,copy} of copies){if(copy.type==="image"&&copy.assetOwned!==false)await mmCloneImageAsset(copy,map.id);copy.x=mmNumber(source.x)+30;copy.y=mmNumber(source.y)+30;const free=source.freeLayout||mmRect(source);copy.freeLayout={...free,x:mmNumber(free.x)+30,y:mmNumber(free.y)+30};copy.gridLayout={...source.gridLayout,order:mmNumber(source.gridLayout?.order)+(source===current ? .5 : 0)};if(ids.has(String(copy.gridLayout.groupId)))copy.gridLayout.groupId=ids.get(String(copy.gridLayout.groupId));((map.groups||[]).includes(source)?map.groups:map.nodes).push(copy)}
+        const edges=(map.edges||[]).filter(edge=>ids.has(String(edge.from))&&ids.has(String(edge.to))).map(edge=>({...edge,id:uid(),from:ids.get(String(edge.from)),to:ids.get(String(edge.to))}));map.edges=[...(map.edges||[]),...edges];if(map.layoutMode==="grid")mmGrid(map)
+      })){phoneMap.selected=selected;mmClosePanel();mmDraw(mmCurrent());mmStatus("복제됨 · 배치 편집으로 위치를 조정할 수 있습니다.")}
+    });
+    const connected=(map.edges||[]).filter(edge=>edge.from===item.id||edge.to===item.id);
+    if(connected.length){body.append(element("h4","","연결선"));for(const edge of connected){const other=mmFind(map,edge.from===item.id?edge.to:edge.from),button=mmButton(body,`${other?.title||"노드"} · ${edge.label||"이름 없는 연결"}`,()=>mmEdgeMenu(edge.id));button.dataset.mmEdge=edge.id}}
+    mmButton(body,"노드 삭제",async()=>{const accepted=await openMobileConfirm({title:"노드를 삭제할까요?",message:"연결선도 삭제됩니다. 연결된 원본 문서는 유지됩니다. 되돌리기로 복원할 수 있습니다.",destructive:true});if(!accepted)return;if(await mmWrite(map=>{map.nodes=(map.nodes||[]).filter(row=>row.id!==item.id);map.groups=(map.groups||[]).filter(row=>row.id!==item.id);map.edges=(map.edges||[]).filter(row=>row.from!==item.id&&row.to!==item.id);for(const node of map.nodes)if(node.gridLayout?.groupId===item.id)node.gridLayout.groupId=null;if(map.layoutMode==="grid")mmGrid(map)})){mmClosePanel();mmDraw(mmCurrent())}})
+  }
+  function mmEdgeMenu(id){
+    const edge=(mmCurrent()?.edges||[]).find(row=>row.id===id);if(!edge)return;const body=mmPanel("연결선 편집"),label=mmField(body,"연결 이름",edge.label),color=mmField(body,"색상",safeColor(edge.color,"#8B75BF"));color.type="color";
+    mmButton(body,"저장",async()=>{if(await mmWrite(map=>{const target=(map.edges||[]).find(row=>row.id===id);if(!target||mmSignature(target)!==mmSignature(edge))throw new Error("mm-edge-changed");target.label=label.value;target.color=color.value}))mmClosePanel()});
+    mmButton(body,"연결 삭제",async()=>{if(await mmWrite(map=>{map.edges=(map.edges||[]).filter(row=>row.id!==id)}))mmClosePanel()})
+  }
+  function mmNewItem(type,extra={}){
+    const s=phoneMap,rect=$("#mindmapReaderScroll").getBoundingClientRect(),x=((rect.width||320)/2-s.view.x)/s.view.z,y=((rect.height||420)/2-s.view.y)/s.view.z;
+    const item={id:uid(),type,title:type==="block"?"새 블록":type==="group"?"새 그룹":"새 메모",text:"",x:Math.round(x-110),y:Math.round(y-65),w:type==="group"?400:220,h:type==="group"?280:130,color:"",...extra};item.freeLayout=mmRect(item);item.gridLayout={...mmRect(item),order:mmItems(s.map).length,groupId:null};return item
+  }
+  async function mmAddItem(item,group=false){
+    if(await mmWrite(async map=>{if(item.type==="image"&&item.assetOwned===false){const image=await mmCloneImageAsset(item,map.id);if(image?.width&&image?.height){item.h=Math.max(90,34+item.w*image.height/image.width);item.freeLayout=mmRect(item);item.gridLayout={...item.gridLayout,h:item.h}}}const key=group?"groups":"nodes";map[key]=map[key]||[];map[key].push(item);if(map.layoutMode==="grid")mmGrid(map)})){
+      phoneMap.selected=item.id;mmClosePanel();mmDraw(mmCurrent());mmFit(mmFind(mmCurrent(),item.id));mmStatus("추가됨 · 위치를 바꾸려면 배치 편집을 켜세요.");const body=mmPanel("항목이 추가되었습니다");mmButton(body,"내용 편집",()=>{mmClosePanel();mmEdit()});mmButton(body,"위치 조정",()=>{mmClosePanel();mmSetLayout(true)});mmButton(body,"마인드맵 보기",mmClosePanel)
+    }
+  }
+  function mmAdd(){
+    const body=mmPanel("항목 추가");for(const [type,label] of [["block","블록"],["note","메모"],["group","그룹"]])mmButton(body,label,()=>mmAddItem(mmNewItem(type),type==="group"));
+    mmButton(body,"이미지",()=>{
+      const session=phoneMap,input=document.createElement("input");input.type="file";input.accept="image/*";input.hidden=true;document.body.append(input);
+      input.addEventListener("cancel",()=>input.remove(),{once:true});
+      input.onchange=async()=>{
+        const file=input.files?.[0];input.remove();if(!file||phoneMap!==session)return;
+        const id=session.id;
+        try{const asset=await prepareMobileImageAsset(file,`mindmap:${id}`);if(phoneMap!==session)return;await mmAddItem(mmNewItem("image",{title:file.name,assetId:asset.id,assetName:file.name,assetOwned:true,w:240,h:Math.max(90,34+240*(asset.height||130)/(asset.width||220))}))}
+        catch(error){mmError(error);body.append(element("p","mm-form-error","이미지를 추가하지 못했습니다."))}
+      };input.click()
+    });
+    mmButton(body,"기존 작품·노트에서 가져오기",()=>mmImport())
+  }
+  function mmImport(owner=null,unit=null,stage=null,blocks=null,path=[]){
+    const state=snapshot(),body=mmPanel("기존 항목 가져오기");
+    const add=(type,title,text,source)=>mmAddItem(mmNewItem(type,{title,text:text||"",source}));
+    if(!owner){for(const project of state.projects||[])mmButton(body,`작품 · ${project.title}`,()=>mmImport(project));for(const note of state.notes||[])mmButton(body,`노트 · ${note.title}`,()=>mmImport(note));if(!body.children.length)body.append(element("p","","가져올 작품이나 노트가 없습니다."));return}
+    mmButton(body,"이전 목록",()=>mmImport());
+    const isNote=(state.notes||[]).some(row=>row.id===owner.id),base=isNote?{noteId:owner.id}:{projectId:owner.id};
+    if(!unit&&!stage&&!blocks){
+      mmButton(body,"이 문서를 연결",()=>add(isNote?"library-note":"project",owner.title,owner.subtitle,{...base}));
+      for(const memo of owner.memos||[])mmButton(body,`메모 · ${(memo.text||"").slice(0,60)}`,()=>add("memo",(memo.text||"").split("\n")[0],memo.text,{...base,tool:"references",memoId:memo.id}));
+      for(const character of owner.characters||[])mmButton(body,`캐릭터 · ${character.name||"이름 없는 캐릭터"}`,()=>add("character",character.name,(character.fields||[]).map(field=>[field.label,field.value].filter(Boolean).join(": ")).join(" · "),{...base,tool:"characters",characterId:character.id}));
+      for(const resource of owner.resources||[]){
+        const isImage=String(resource.type||resource.mimeType||"").startsWith("image/"),source={...base,tool:"references",resourceId:resource.id};
+        if(isImage)mmButton(body,`이미지 · ${resource.name||"자료"}`,()=>mmAddItem(mmNewItem("image",{title:resource.name||"자료",assetId:resource.assetId||resource.id,assetName:resource.name||"",assetOwned:false,source})));
+        else mmButton(body,`자료 · ${resource.name||"자료"}`,()=>add("resource",resource.name,resource.type||"파일",source))
       }
-      edgesHost.append(line)
+      if(isNote)return;if(owner.kind==="long"){for(const episode of owner.episodes||[])mmButton(body,`화 · ${episode.title}`,()=>mmImport(owner,episode));return}unit=owner
+    }
+    if(!stage&&!blocks){if(owner.kind==="long")mmButton(body,"이 화를 연결",()=>add("episode",unit.title,unit.subtitle,{projectId:owner.id,episodeId:unit.id}));for(const definition of unit.stageDefs||[])mmButton(body,`파트 · ${definition.name}`,()=>mmImport(owner,unit,definition));return}
+    const source={projectId:owner.id,episodeId:owner.kind==="long"?unit.id:null,stageId:stage.id};
+    if(!blocks){mmButton(body,"이 파트를 연결",()=>add("stage",stage.name,stage.hint,source));blocks=unit.stages?.[stage.id]||[]}
+    for(const block of blocks){const next=[...path,block.id];mmButton(body,`블록 · ${block.title||"제목 없는 블록"}`,()=>add("block",block.title,block.summary,{...source,path:next}));if(block.children?.length)mmButton(body,`하위 블록 · ${block.title||"블록"}`,()=>mmImport(owner,unit,stage,block.children,next))}
+  }
+  function mmAction(action){
+    const s=phoneMap;if(!s||s.busy)return;
+    if(action==="layout")mmSetLayout(!s.layout);
+    else if(action==="fit")mmFit();else if(action==="focus")mmFit(mmFind(s.map,s.selected));else if(action==="zoom-in")mmZoom(s.view.z*1.2);else if(action==="zoom-out")mmZoom(s.view.z/1.2);
+    else if(action==="edit")mmEdit();else if(action==="menu")mmMenu();else if(action==="add")mmAdd();
+    else if(["move","resize","connect"].includes(action)&&s.layout){s.tool=action;mmDraw(s.map);mmStatus(action==="connect"?"연결할 대상 노드나 그룹을 누르세요.":action==="resize"?"선택 항목의 오른쪽 아래 핸들을 드래그하세요.":"선택 항목을 드래그하여 이동하세요.")}
+    else if(action==="undo"){
+      const entry=s.undo.at(-1);if(!entry)return;mmWrite((map)=>{Object.keys(map).forEach(key=>delete map[key]);Object.assign(map,clone(entry.before))},{expected:entry.after,history:false,undoing:true}).then(ok=>{if(ok){s.undo.pop();if(s.undo.length)s.undo.at(-1).after=mmSignature(mmCurrent());mmTools()}})
     }
   }
 

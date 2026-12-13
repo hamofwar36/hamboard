@@ -3857,6 +3857,11 @@
 
   // Transient phone interaction state. Only completed edits go through the guarded repository.
   let phoneMap=null,mindmapBlockReturn=null,mindmapViewReturn=null;
+  // 10%까지 축소해야 큰 지도도 "전체"에서 한 화면에 들어옵니다.
+  const MM_MIN_ZOOM=.1,MM_MAX_ZOOM=2.5,MM_GRID=24;
+  const mmClampZoom=value=>Math.max(MM_MIN_ZOOM,Math.min(MM_MAX_ZOOM,value));
+  const mmReducedMotion=()=>{try{return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches===true}catch{return false}};
+  const mmNow=()=>(window.performance?.now?.()??Date.now());
   const mmNumber=(value,fallback=0)=>Number.isFinite(Number(value))?Number(value):fallback;
   const mmRect=item=>({x:mmNumber(item.x),y:mmNumber(item.y),w:mmNumber(item.w,220),h:mmNumber(item.h,130)});
   const mmItems=map=>[...(map.groups||[]),...(map.nodes||[])];
@@ -3974,13 +3979,13 @@
     body.prepend(bar,status);body.append(tools);
     bar.addEventListener("click",event=>mmAction(event.target.closest("[data-mm-action]")?.dataset.mmAction));
     tools.addEventListener("click",event=>mmAction(event.target.closest("[data-mm-action]")?.dataset.mmAction));
-    const surface=$("#mindmapReaderScroll");surface.tabIndex=0;surface.setAttribute("aria-label","마인드맵. 드래그로 이동, 두 손가락으로 확대");
+    const surface=$("#mindmapReaderScroll");surface.tabIndex=0;surface.setAttribute("aria-label","마인드맵. 드래그로 이동, 두 손가락으로 확대, 두 번 탭하여 확대");const zoomChip=element("button","mm-zoom-chip","100%");zoomChip.type="button";zoomChip.id="mmZoomChip";zoomChip.setAttribute("aria-label","배율 100%로 보기");zoomChip.addEventListener("click",event=>{event.stopPropagation();if(!phoneMap)return;const rect=surface.getBoundingClientRect();mmAnimateView(mmZoomView(1,rect.left+rect.width/2,rect.top+rect.height/2))});surface.append(zoomChip);
     surface.addEventListener("pointerdown",mmDown);surface.addEventListener("pointermove",mmMove);surface.addEventListener("pointerup",mmUp);surface.addEventListener("pointercancel",mmCancel);surface.addEventListener("lostpointercapture",event=>{if(phoneMap?.pointers.has(event.pointerId))mmCancel()});
     surface.addEventListener("contextmenu",event=>event.preventDefault());
     surface.addEventListener("wheel",event=>{if(!phoneMap)return;event.preventDefault();if(event.ctrlKey||event.metaKey)mmZoom(phoneMap.view.z*Math.exp(-event.deltaY*.005),event.clientX,event.clientY);else{phoneMap.view.x-=event.deltaX;phoneMap.view.y-=event.deltaY;mmTransform()}},{passive:false});
     surface.addEventListener("keydown",event=>{const item=event.target.closest("[data-mm-id]");if(event.key==="Enter"&&item){event.preventDefault();mmSelect(item.dataset.mmId)}});
     window.addEventListener("resize",()=>{if(phoneMap&&!mindmapReaderScreen.hidden)mmTransform()});
-    document.addEventListener("visibilitychange",()=>{if(document.hidden)mmCancel()});
+    document.addEventListener("visibilitychange",()=>{if(document.hidden){mmCancel();mmStopMotion()}});
     backButton.addEventListener("click",event=>{if(mindmapReaderScreen.hidden||!phoneMap)return;if(phoneMap.panel){event.stopImmediatePropagation();mmClosePanel()}else if(phoneMap.layout){event.stopImmediatePropagation();mmSetLayout(false)}},true)
   }
   function mmTools(){
@@ -3993,18 +3998,63 @@
     $("[data-mm-action=add]").disabled=s.busy;mindmapReaderScreen.classList.toggle("mm-layout-editing",s.layout)
   }
   function mmTransform(){
-    const v=phoneMap?.view;if(!v)return;$("#mindmapReaderCanvas").style.transform=`translate(${v.x}px,${v.y}px) scale(${v.z})`;$("#mindmapReaderScroll").style.setProperty("--mm-grid-size",`${24*v.z}px`);$("#mindmapReaderScroll").style.setProperty("--mm-handle-size",`${44/v.z}px`);$("#mindmapReaderScroll").style.setProperty("--mm-handle-font",`${24/v.z}px`)
+    const v=phoneMap?.view;if(!v)return;const surface=$("#mindmapReaderScroll");$("#mindmapReaderCanvas").style.transform=`translate(${v.x}px,${v.y}px) scale(${v.z})`;let step=MM_GRID*v.z;while(step<18)step*=2;while(step>=36)step/=2;surface.style.setProperty("--mm-grid-size",`${step}px`);surface.style.setProperty("--mm-grid-fine",`${step/2}px`);surface.style.setProperty("--mm-grid-fine-alpha",`${Math.round(Math.max(0,Math.min(1,(step/2-9)/9))*100)}%`);surface.style.setProperty("--mm-grid-x",`${v.x-step/2}px`);surface.style.setProperty("--mm-grid-y",`${v.y-step/2}px`);surface.style.setProperty("--mm-grid-fine-x",`${v.x-step/4}px`);surface.style.setProperty("--mm-grid-fine-y",`${v.y-step/4}px`);const chip=$("#mmZoomChip");if(chip){chip.textContent=`${Math.round(v.z*100)}%`;chip.setAttribute("aria-label",`현재 배율 ${Math.round(v.z*100)}%. 눌러서 100%로 보기`)}$("#mindmapReaderScroll").style.setProperty("--mm-handle-size",`${44/v.z}px`);$("#mindmapReaderScroll").style.setProperty("--mm-handle-font",`${24/v.z}px`)
   }
-  function mmZoom(zoom,clientX,clientY){
-    const s=phoneMap,rect=$("#mindmapReaderScroll").getBoundingClientRect(),v=s.view,z=Math.max(.25,Math.min(2.5,zoom)),x=clientX==null?rect.width/2:clientX-rect.left,y=clientY==null?rect.height/2:clientY-rect.top;
-    v.x=x-(x-v.x)*z/v.z;v.y=y-(y-v.y)*z/v.z;v.z=z;mmTransform()
+  function mmZoomView(zoom,clientX,clientY){
+    const s=phoneMap,rect=$("#mindmapReaderScroll").getBoundingClientRect(),v=s.view,z=mmClampZoom(zoom),x=clientX==null?rect.width/2:clientX-rect.left,y=clientY==null?rect.height/2:clientY-rect.top;
+    return {x:x-(x-v.x)*z/v.z,y:y-(y-v.y)*z/v.z,z}
+  }
+  function mmZoom(zoom,clientX,clientY){mmStopMotion();phoneMap.view=mmZoomView(zoom,clientX,clientY);mmTransform()}
+  function mmStopMotion(){const s=phoneMap;if(s?.motion){window.cancelAnimationFrame?.(s.motion);s.motion=0}}
+  // Smoothly moves the camera (double tap, 100% chip). Layout data is never touched.
+  function mmAnimateView(target,duration=220){
+    const s=phoneMap;if(!s||!target)return;mmStopMotion();
+    if(mmReducedMotion()||!window.requestAnimationFrame){s.view={...target};mmTransform();return}
+    const from={...s.view},start=mmNow(),ease=t=>1-Math.pow(1-t,3);
+    // Interpolate in log-zoom space so zooming feels even, and keep the screen point under the target stable.
+    const step=()=>{if(phoneMap!==s)return;const t=Math.min(1,(mmNow()-start)/duration),k=ease(t),z=Math.exp(Math.log(from.z)+(Math.log(target.z)-Math.log(from.z))*k),w=from.z===target.z?k:(z-from.z)/(target.z-from.z);s.view={x:from.x+(target.x-from.x)*w,y:from.y+(target.y-from.y)*w,z};mmTransform();s.motion=t<1?window.requestAnimationFrame(step):0};
+    s.motion=window.requestAnimationFrame(step)
+  }
+  // Pan keeps a little momentum after the finger leaves, like native maps.
+  function mmStartInertia(samples){
+    const s=phoneMap;if(!s||!Array.isArray(samples)||samples.length<2||mmReducedMotion()||!window.requestAnimationFrame)return;
+    const now=mmNow(),recent=samples.filter(point=>now-point.t<=100);if(recent.length<2)return;
+    const a=recent[0],b=recent.at(-1),dt=b.t-a.t;if(dt<10)return;
+    let vx=(b.x-a.x)/dt,vy=(b.y-a.y)/dt;if(Math.hypot(vx,vy)<.25)return;
+    const cap=2.6,speed=Math.hypot(vx,vy);if(speed>cap){vx*=cap/speed;vy*=cap/speed}
+    let last=mmNow();
+    const step=()=>{if(phoneMap!==s)return;const time=mmNow(),elapsed=Math.min(48,time-last);last=time;s.view.x+=vx*elapsed;s.view.y+=vy*elapsed;const decay=Math.pow(.992,elapsed);vx*=decay;vy*=decay;mmTransform();s.motion=Math.hypot(vx,vy)>.02?window.requestAnimationFrame(step):0};
+    s.motion=window.requestAnimationFrame(step)
+  }
+  function mmFitView(all,w,h,single=false){
+    const boxes=all.map(mmRect),x=Math.min(...boxes.map(r=>r.x)),y=Math.min(...boxes.map(r=>r.y)),right=Math.max(...boxes.map(r=>r.x+r.w)),bottom=Math.max(...boxes.map(r=>r.y+r.h)),z=Math.max(MM_MIN_ZOOM,Math.min(single?1.25:1,(w-48)/Math.max(1,right-x),(h-48)/Math.max(1,bottom-y)));
+    return {x:(w-(right-x)*z)/2-x*z,y:(h-(bottom-y)*z)/2-y*z,z}
   }
   function mmFit(item=null){
     const all=item?[item]:mmItems(phoneMap.map),rect=$("#mindmapReaderScroll").getBoundingClientRect(),w=rect.width||320,h=rect.height||420;
-    if(!all.length){phoneMap.view={x:30,y:30,z:1};mmTransform();return}
-    const boxes=all.map(mmRect),x=Math.min(...boxes.map(r=>r.x)),y=Math.min(...boxes.map(r=>r.y)),right=Math.max(...boxes.map(r=>r.x+r.w)),bottom=Math.max(...boxes.map(r=>r.y+r.h)),z=Math.max(.25,Math.min(item?1.25:1,(w-48)/(right-x),(h-48)/(bottom-y)));
-    phoneMap.view={x:(w-(right-x)*z)/2-x*z,y:(h-(bottom-y)*z)/2-y*z,z};mmTransform()
+    if(!all.length){mmStopMotion();phoneMap.view={x:30,y:30,z:1};mmTransform();return}
+    mmStopMotion();phoneMap.view=mmFitView(all,w,h,Boolean(item));mmTransform()
   }
+  // Same ports and curve shape as the Windows mindmap, so a map reads the same on both devices.
+  function mmPort(r,target){
+    const cx=r.x+r.w/2,cy=r.y+r.h/2,dx=target.x+target.w/2-cx,dy=target.y+target.h/2-cy;
+    if(Math.abs(dx)>=Math.abs(dy))return dx>=0?{x:r.x+r.w,y:cy,dx:1,dy:0}:{x:r.x,y:cy,dx:-1,dy:0};
+    return dy>=0?{x:cx,y:r.y+r.h,dx:0,dy:1}:{x:cx,y:r.y,dx:0,dy:-1}
+  }
+  function mmEdgePath(a,b){
+    const p=mmPort(a,b),q=mmPort(b,a),distance=Math.hypot(q.x-p.x,q.y-p.y);
+    if(distance<=180)return {d:`M ${p.x} ${p.y} L ${q.x} ${q.y}`,mx:(p.x+q.x)/2,my:(p.y+q.y)/2};
+    const stub=Math.min(22,Math.max(14,distance*.08)),bend=Math.min(96,Math.max(34,distance*.28)),p2={x:p.x+p.dx*stub,y:p.y+p.dy*stub},q2={x:q.x+q.dx*stub,y:q.y+q.dy*stub},c1={x:p2.x+p.dx*bend,y:p2.y+p.dy*bend},c2={x:q2.x+q.dx*bend,y:q2.y+q.dy*bend};
+    return {d:`M ${p.x} ${p.y} L ${p2.x} ${p2.y} C ${c1.x} ${c1.y} ${c2.x} ${c2.y} ${q2.x} ${q2.y} L ${q.x} ${q.y}`,mx:(p2.x+3*c1.x+3*c2.x+q2.x)/8,my:(p2.y+3*c1.y+3*c2.y+q2.y)/8}
+  }
+  // Selection only changes highlights, so nodes (and their images) are not rebuilt on every tap.
+  function mmApplySelection(){
+    const s=phoneMap;if(!s)return;if(s.selected&&!mmFind(s.map,s.selected))s.selected="";
+    $("#mindmapReaderNodes")?.querySelectorAll("[data-mm-id]").forEach(box=>{const on=box.dataset.mmId===s.selected;box.classList.toggle("mm-selected",on);box.setAttribute("aria-pressed",String(on))});
+    $("#mindmapReaderEdges")?.querySelectorAll(".mindmap-readonly-edge").forEach(path=>path.classList.toggle("mm-active",Boolean(s.selected)&&(path.dataset.mmFrom===s.selected||path.dataset.mmTo===s.selected)));
+    mmTools()
+  }
+  function mmRefreshSelection(){const s=phoneMap;if(!s)return;if(s.layout&&s.tool==="resize")mmDraw(s.map);else mmApplySelection()}
   function mmDraw(map,{geometryOnly=false}={}){
     const s=phoneMap;if(!s)return;s.map=clone(map);if(s.selected&&!mmFind(map,s.selected))s.selected="";
     const nodesHost=$("#mindmapReaderNodes"),edgesHost=$("#mindmapReaderEdges"),state=geometryOnly?null:snapshot(),rendered=geometryOnly?new Map([...nodesHost.children].map(box=>[box.dataset.mmId,box])):null;if(!geometryOnly)nodesHost.replaceChildren();edgesHost.replaceChildren();
@@ -4027,10 +4077,9 @@
     }
     for(const edge of map.edges||[]){
       const a=positions.get(String(edge.from)),b=positions.get(String(edge.to));if(!a||!b)continue;
-      const ac={x:a.x+a.w/2,y:a.y+a.h/2},bc={x:b.x+b.w/2,y:b.y+b.h/2},dx=bc.x-ac.x,dy=bc.y-ac.y;
-      const border=(center,r,sign)=>{const factor=1/Math.max(Math.abs(dx)/(r.w/2),Math.abs(dy)/(r.h/2),1);return {x:center.x+dx*factor*sign,y:center.y+dy*factor*sign}};
-      const from=border(ac,a,1),to=border(bc,b,-1),line=document.createElementNS("http://www.w3.org/2000/svg","line");for(const [name,value] of Object.entries({x1:from.x,y1:from.y,x2:to.x,y2:to.y}))line.setAttribute(name,value);line.setAttribute("class","mindmap-readonly-edge");line.style.stroke=safeColor(edge.color,"var(--ui-accent-strong)");edgesHost.append(line);
-      if(edge.label){const label=document.createElementNS("http://www.w3.org/2000/svg","text");label.setAttribute("x",(from.x+to.x)/2);label.setAttribute("y",(from.y+to.y)/2-8);label.setAttribute("text-anchor","middle");label.setAttribute("class","mm-edge-label");label.textContent=edge.label;edgesHost.append(label)}
+      const {d,mx,my}=mmEdgePath(a,b),path=document.createElementNS("http://www.w3.org/2000/svg","path");
+      path.setAttribute("d",d);path.setAttribute("class",`mindmap-readonly-edge${s.selected&&(String(edge.from)===s.selected||String(edge.to)===s.selected)?" mm-active":""}`);path.dataset.mmFrom=String(edge.from);path.dataset.mmTo=String(edge.to);path.style.stroke=safeColor(edge.color,"var(--ui-accent-strong)");edgesHost.append(path);
+      if(edge.label){const label=document.createElementNS("http://www.w3.org/2000/svg","text");label.setAttribute("x",mx);label.setAttribute("y",my-8);label.setAttribute("text-anchor","middle");label.setAttribute("class","mm-edge-label");label.textContent=edge.label;edgesHost.append(label)}
     }
     if(!nodes.length&&!groups.length)nodesHost.append(element("div","empty-mindmap","＋ 추가로 첫 노드를 만들어 보세요."));mmTransform();if(!geometryOnly)mmTools()
   }
@@ -4050,26 +4099,26 @@
     const s=phoneMap;if(s.layout&&s.tool==="connect"&&s.selected&&s.selected!==id){
       const from=s.selected;s.tool="move";mmWrite(map=>{map.edges=map.edges||[];if(!map.edges.some(edge=>edge.from===from&&edge.to===id||edge.from===id&&edge.to===from))map.edges.push({id:uid(),from,to:id,label:"",color:""})});return
     }
-    s.selected=id;mmDraw(s.map);mmStatus(s.layout&&s.tool==="connect"?"연결할 대상 노드나 그룹을 누르세요.":s.layout?"노드를 드래그하여 이동하세요.":"내용 편집이나 메뉴를 선택하세요.")
+    s.selected=id;mmRefreshSelection();mmStatus(s.layout&&s.tool==="connect"?"연결할 대상 노드나 그룹을 누르세요.":s.layout?"노드를 드래그하여 이동하세요.":"내용 편집이나 메뉴를 선택하세요.")
   }
   function mmDown(event){
-    const s=phoneMap;if(!s||s.panel||event.button>0||s.busy)return;event.preventDefault();const surface=$("#mindmapReaderScroll"),r=surface.getBoundingClientRect(),point={x:event.clientX-r.left,y:event.clientY-r.top};s.pointers.set(event.pointerId,point);surface.setPointerCapture?.(event.pointerId);
+    const s=phoneMap;if(!s||s.panel||event.button>0||s.busy)return;if(event.target.closest?.(".mm-zoom-chip"))return;mmStopMotion();event.preventDefault();const surface=$("#mindmapReaderScroll"),r=surface.getBoundingClientRect(),point={x:event.clientX-r.left,y:event.clientY-r.top};s.pointers.set(event.pointerId,point);surface.setPointerCapture?.(event.pointerId);
     if(s.pointers.size===2){
-      if(s.gesture?.preview)mmDraw(mmCurrent()||s.map);
+      if(s.gesture?.preview)mmDraw(mmCurrent()||s.map);s.lastTap=null;
       const [a,b]=[...s.pointers.values()],center={x:(a.x+b.x)/2,y:(a.y+b.y)/2};s.gesture={kind:"pinch",distance:Math.hypot(a.x-b.x,a.y-b.y),center,view:{...s.view}};return
     }
     if(s.pointers.size>2)return;
     const id=event.target.closest("[data-mm-id]")?.dataset.mmId||"",item=mmFind(s.map,id),resize=event.target.closest("[data-mm-resize]");
     s.gesture={kind:s.layout&&item&&s.tool!=="connect"?(resize?"resize":"move"):"pan",id,start:point,view:{...s.view},baseline:clone(mmCurrent()||s.map),moved:false,preview:null,imageRatio:(event.target.closest("[data-mm-id]")?.querySelector("img")?.naturalWidth||0)/(event.target.closest("[data-mm-id]")?.querySelector("img")?.naturalHeight||1)};
-    if(s.layout&&item&&s.tool!=="connect"){s.selected=id;mmDraw(s.map)}
+    if(s.layout&&item&&s.tool!=="connect"&&s.selected!==id){s.selected=id;mmRefreshSelection()}
   }
   function mmMove(event){
     const s=phoneMap,g=s?.gesture;if(!g||!s.pointers.has(event.pointerId))return;event.preventDefault();const r=$("#mindmapReaderScroll").getBoundingClientRect(),p={x:event.clientX-r.left,y:event.clientY-r.top};s.pointers.set(event.pointerId,p);
     if(g.kind==="pinch"){
-      if(s.pointers.size!==2)return;const [a,b]=[...s.pointers.values()],center={x:(a.x+b.x)/2,y:(a.y+b.y)/2},z=Math.max(.25,Math.min(2.5,g.view.z*Math.hypot(a.x-b.x,a.y-b.y)/Math.max(1,g.distance)));s.view={x:center.x-(g.center.x-g.view.x)*z/g.view.z,y:center.y-(g.center.y-g.view.y)*z/g.view.z,z};mmTransform();return
+      if(s.pointers.size!==2)return;const [a,b]=[...s.pointers.values()],center={x:(a.x+b.x)/2,y:(a.y+b.y)/2},z=mmClampZoom(g.view.z*Math.hypot(a.x-b.x,a.y-b.y)/Math.max(1,g.distance));s.view={x:center.x-(g.center.x-g.view.x)*z/g.view.z,y:center.y-(g.center.y-g.view.y)*z/g.view.z,z};mmTransform();return
     }
     const dx=p.x-g.start.x,dy=p.y-g.start.y;if(!g.moved&&Math.hypot(dx,dy)<8)return;g.moved=true;
-    if(g.kind==="pan"){s.view.x=g.view.x+dx;s.view.y=g.view.y+dy;mmTransform();return}
+    if(g.kind==="pan"){s.view.x=g.view.x+dx;s.view.y=g.view.y+dy;(g.samples||=[]).push({x:p.x,y:p.y,t:mmNow()});if(g.samples.length>8)g.samples.shift();mmTransform();return}
     const map=clone(g.baseline),item=mmFind(map,g.id);if(!item)return;const original=mmFind(g.baseline,g.id),group=(map.groups||[]).includes(item),snap=value=>map.snapEnabled?Math.round(value/30)*30:Math.round(value);
     if(g.kind==="resize"){
       if(group&&map.layoutMode==="grid")return;
@@ -4092,8 +4141,20 @@
     const s=phoneMap,g=s?.gesture;if(!g||!s.pointers.has(event.pointerId))return;s.pointers.delete(event.pointerId);
     if(g.kind==="pinch"){if(s.pointers.size>=2){const [a,b]=[...s.pointers.values()];s.gesture={kind:"pinch",distance:Math.hypot(a.x-b.x,a.y-b.y),center:{x:(a.x+b.x)/2,y:(a.y+b.y)/2},view:{...s.view}};return}if(s.pointers.size){s.gesture={kind:"pan",id:"",start:[...s.pointers.values()][0],view:{...s.view},baseline:clone(mmCurrent()||s.map),moved:true};return}s.gesture=null;return}
     s.gesture=null;
+    if(g.moved){s.lastTap=null;if(g.kind==="pan"&&!s.pointers.size)mmStartInertia(g.samples)}
     if(g.moved&&g.preview){const preview=g.preview;mmWrite(map=>{map.nodes=preview.nodes;map.groups=preview.groups},{expected:mmSignature(g.baseline)})}
-    else if(!g.moved)mmSelect(g.id);
+    else if(!g.moved){
+      const now=mmNow(),last=s.lastTap,isDouble=last&&now-last.t<320&&last.id===g.id&&Math.hypot(last.x-g.start.x,last.y-g.start.y)<32&&!(s.layout&&s.tool==="connect");
+      s.lastTap=isDouble?null:{t:now,x:g.start.x,y:g.start.y,id:g.id};
+      if(isDouble)mmDoubleTap(g);else mmSelect(g.id)
+    }
+  }
+  // Double tap: on a node it frames that node, on empty space it zooms in there (zooms back out at the limit).
+  function mmDoubleTap(g){
+    const s=phoneMap,rect=$("#mindmapReaderScroll").getBoundingClientRect(),item=g.id?mmFind(s.map,g.id):null;
+    if(item){mmAnimateView(mmFitView([item],rect.width||320,rect.height||420,true));return}
+    if(s.view.z>=MM_MAX_ZOOM*.98){mmAnimateView(mmFitView(mmItems(s.map).length?mmItems(s.map):[{x:0,y:0,w:rect.width,h:rect.height}],rect.width||320,rect.height||420));return}
+    mmAnimateView(mmZoomView(s.view.z*2,rect.left+g.start.x,rect.top+g.start.y))
   }
   function mmCancel(){
     const s=phoneMap;if(!s)return;const hadPreview=s.gesture?.preview;s.gesture=null;s.pointers.clear();if(hadPreview){const latest=mmCurrent();if(latest)mmDraw(latest)}
@@ -4345,7 +4406,7 @@
     let toast=document.getElementById("mobileSyncToast");
     if(!toast){toast=element("div","mobile-sync-toast");toast.id="mobileSyncToast";toast.setAttribute("role","status");toast.setAttribute("aria-live","polite");document.body.append(toast)}
     toast.textContent=String(message||"");toast.classList.add("visible");
-    clearTimeout(syncToastTimer);syncToastTimer=setTimeout(()=>toast.classList.remove("visible"),3200)
+    clearTimeout(syncToastTimer);syncToastTimer=setTimeout(()=>toast.classList.remove("visible"),Math.min(9000,Math.max(3200,String(message||"").length*70)))
   }
   function noticeReadonly(lock=null){
     if(Date.now()-syncNoticeAt<2500)return;syncNoticeAt=Date.now();
@@ -4613,12 +4674,11 @@
     if(name==="committing"){updatePublishPanel({stage:"saving"});return}
     if(name==="conflicts"){
       const rows=Array.isArray(detail)?detail:[];if(!rows.length)return;
-      const copied=rows.filter(item=>/copy/.test(String(item?.kind||""))).length,merged=rows.filter(item=>["field-merged","initial-merged"].includes(String(item?.kind||""))).length,remoteKept=rows.filter(item=>/remote-kept|local-deleted-remote-modified/.test(String(item?.kind||""))).length,parts=[];
-      if(copied)parts.push(`복사본 보존 ${copied}건`);
-      if(merged)parts.push(`자동 병합 ${merged}건`);
-      if(remoteKept)parts.push(`같은 필드 충돌로 클라우드 값 유지 ${remoteKept}건`);
-      showSyncToast(`동기화 충돌 ${rows.length}건: ${parts.join(" · ")||"내용을 확인했습니다."}`);
-      logDiagnostic("warn","SYNC",`동기화 충돌 ${rows.length}건: ${parts.join(" · ")||"분류 없음"}`);return
+      // Same wording as the Windows app (shared sync-coordination.js), naming what was kept where.
+      const outcome=item=>{const kind=String(item?.kind||"");if(/copy/.test(kind))return "copy";if(kind==="field-merged"||kind==="initial-merged")return "merged";if(kind==="local-deleted-remote-modified")return "restored";if(kind==="initial-trash-newer")return item.kept==="local"?"local-kept":"remote-kept";return "remote-kept"};
+      const message=syncCoordination?.conflictNotice?.(rows.map(item=>({type:item?.type,title:item?.title,outcome:outcome(item)})))||`동기화 충돌 ${rows.length}건을 자동으로 처리했어요.`;
+      showSyncToast(message);
+      logDiagnostic("warn","SYNC",message);return
     }
     if(name==="result")publishPanelResult(detail);
     if(name==="result"&&googleDrive?.status?.().connected&&navigator.onLine!==false){

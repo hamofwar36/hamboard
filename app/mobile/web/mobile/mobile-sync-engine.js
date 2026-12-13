@@ -11,7 +11,7 @@
 
   const META_VERSION=1;
   const CONFLICT_COPY_TYPES=new Set(["project","note","mindmap","calendar-event","character","quick-memo"]);
-  const POLL_ACTIVE_MS=5000,POLL_READONLY_MS=5000,PUSH_DEBOUNCE_MS=300,PUSH_MAX_WAIT_MS=1500,LEASE_SETTLE_MS=600,PRESENCE_TICK_MS=1000,BACKGROUND_RETRY_LIMIT=5;
+  const FULL_LIST_INTERVAL_MS=60000,POLL_ACTIVE_MS=5000,POLL_READONLY_MS=5000,PUSH_DEBOUNCE_MS=300,PUSH_MAX_WAIT_MS=1500,LEASE_SETTLE_MS=600,PRESENCE_TICK_MS=1000,BACKGROUND_RETRY_LIMIT=5;
 
   const clone=value=>value===undefined?undefined:typeof structuredClone==="function"?structuredClone(value):JSON.parse(JSON.stringify(value));
   const text=value=>String(value??"");
@@ -159,6 +159,8 @@
       else conflicts.push({key,type:row.type,id:row.id,kind:L?"remote-kept":"local-deleted-remote-modified"})
     }
     for(const copy of copies){const list=Array.isArray(merged[copy.row.field])?merged[copy.row.field]:(merged[copy.row.field]=[]);list.push(copy.value)}
+    // The notice names the item ("작품 ‘…’"), so each conflict carries a readable title.
+    for(const conflict of conflicts){const value=localRows.get(conflict.key)?.value||remoteRows.get(conflict.key)?.value||baseRows.get(conflict.key)?.value,key=documentTitleKey(value);conflict.title=key?text(value[key]):text(value?.text).split("\n")[0]}
     return {merged,conflicts,remoteApplied,copies:copies.length}
   }
 
@@ -389,6 +391,30 @@
       }finally{await drive.deleteSyncObject(held.lease).catch(error=>log("warn","lease-release-deferred",error))}
     }
 
+    // -- change feed ----------------------------------------------------------------------
+    // Idle polls ask Drive's change feed whether anything changed in the app folder and skip the full
+    // commit listing when nothing did. A full listing still runs with local edits to upload, while
+    // another device holds an editing lock (locks expire by time, not by a file change), after a
+    // failed or blocked cycle, after any change-feed error, and at least once a minute.
+    let changeToken="",changeTokenFresh=false,lastFullListAt=0;
+    async function quietSinceLastCheck(reason,pullOnly){
+      if(reason!=="poll"||pullOnly||typeof drive.changesSince!=="function")return false;
+      if(!changeToken||!text(meta?.baseRevision)||pendingChanges().length||remoteLocks.size||uploadBlocked())return false;
+      if(now()-lastFullListAt>=FULL_LIST_INTERVAL_MS)return false;
+      try{
+        const result=await drive.changesSince(changeToken),next=text(result?.newStartPageToken);
+        if(result?.changed){changeToken=next;changeTokenFresh=!!next;return false}
+        if(next)changeToken=next;
+        return true
+      }catch(error){changeToken="";changeTokenFresh=false;log("info","change-feed-fallback",error);return false}
+    }
+    // Taken before the full listing, so a change made while it runs is still reported next time.
+    async function refreshChangeToken(){
+      if(typeof drive.changesStartToken!=="function")return;
+      if(changeTokenFresh&&changeToken){changeTokenFresh=false;return}
+      try{changeToken=text((await drive.changesStartToken())?.startPageToken);changeTokenFresh=false}catch(error){changeToken="";changeTokenFresh=false;log("info","change-feed-token-unavailable",error)}
+    }
+
     // -- cycle ----------------------------------------------------------------------------
     async function cycle(reason,{pullOnly=false}={}){
       let phase="preflight";
@@ -402,8 +428,10 @@
         // A presence stored by an earlier page session (or one the page left when it was hidden) is stale here.
         if(meta?.presence&&!ownPresence&&!presenceBusy)await releaseStoredPresence("stale-presence-cleanup");
         phase="flush-local-saves";await hooks.flushPendingSaves?.();
+        phase="change-feed";if(await quietSinceLastCheck(reason,pullOnly))return {synced:true,quiet:true,changes:0,reason};
         for(let attempt=0;attempt<3;attempt++){
-          phase="list-remote";const objects=await listTopology();updateRemotePresence(objects);
+          if(attempt===0){phase="change-feed";await refreshChangeToken()}
+          phase="list-remote";const objects=await listTopology();lastFullListAt=now();updateRemotePresence(objects);
           phase="pull-remote";const pulled=await pull(objects);if(pulled.blocked||pulled.deferred)return {...pulled,phase};
           // Return check: the latest remote state is applied; this device's own upload follows right after.
           if(pullOnly){const pushDeferred=pendingChanges().length>0;return {synced:true,pulled:pulled.changed===true,conflicts:pulled.conflicts||0,pushDeferred,reason,...(pushDeferred?{retryInMs:PUSH_DEBOUNCE_MS}:{})}}

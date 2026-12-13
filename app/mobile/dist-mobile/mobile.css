@@ -1762,3 +1762,17 @@ body[data-mode=dark] .mindmap-reader-canvas{background-image:none}
 .mm-layout-editing.mm-has-selection .mindmap-reader-scroll{height:clamp(200px,calc(100dvh - 415px),740px)}
 @media(min-width:700px){.mm-has-selection .mindmap-reader-scroll,.mm-layout-editing.mm-has-selection .mindmap-reader-scroll{height:clamp(400px,calc(100dvh - 350px),850px)}}
 .mm-panel-head .mm-save{margin-left:auto;background:var(--ui-control-primary-bg);color:var(--ui-control-primary-fg);font-weight:650}
+
+/* 0.3.63 · 마인드맵 배경 · 연결선 · 배율 표시 */
+/* 점 간격은 화면에서 항상 18~36px 사이로 유지합니다. 축소하면 간격이 두 배씩 넓어지고, 중간 단계의 점은 서서히 나타납니다. 점은 지도와 함께 움직입니다. */
+.mindmap-reader-scroll{
+  background-image:radial-gradient(circle,var(--ui-border-default) 1px,transparent 1.2px);
+  background-image:radial-gradient(circle,var(--ui-border-default) 1px,transparent 1.2px),radial-gradient(circle,color-mix(in srgb,var(--ui-border-default) var(--mm-grid-fine-alpha,0%),transparent) 1px,transparent 1.2px);
+  background-size:var(--mm-grid-size,24px) var(--mm-grid-size,24px),var(--mm-grid-fine,12px) var(--mm-grid-fine,12px);
+  background-position:var(--mm-grid-x,0) var(--mm-grid-y,0),var(--mm-grid-fine-x,0) var(--mm-grid-fine-y,0)
+}
+.mindmap-readonly-edge{fill:none;stroke-width:2.2;vector-effect:non-scaling-stroke;opacity:.72;transition:stroke-width .18s ease,opacity .18s ease}
+.mindmap-readonly-edge.mm-active{stroke-width:3.6;opacity:1}
+.mm-zoom-chip{position:absolute;right:10px;bottom:10px;z-index:6;min-width:52px;min-height:32px;padding:6px 10px;border:1px solid var(--ui-border-default);border-radius:999px;background:color-mix(in srgb,var(--ui-surface-default) 88%,transparent);color:var(--ui-content-muted);font:inherit;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;box-shadow:0 2px 8px rgba(0,0,0,.08);touch-action:manipulation}
+.mm-zoom-chip:focus-visible{outline:3px solid var(--ui-accent-strong);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){.mindmap-readonly-edge{transition:none}}

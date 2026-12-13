@@ -256,6 +256,24 @@
     return {objects,truncated:false}
   }
 
+  // Drive change feed for the app folder: idle polls only ask whether anything changed, then list
+  // commits only when something did (same rules as the Windows app).
+  const DRIVE_CHANGES_URL="https://www.googleapis.com/drive/v3/changes";
+  const validChangeToken=value=>typeof value==="string"&&value.length>0&&value.length<=512&&/^[A-Za-z0-9._~-]+$/.test(value);
+  async function changesStartToken(){
+    const url=new URL(`${DRIVE_CHANGES_URL}/startPageToken`);url.searchParams.set("fields","startPageToken");
+    const value=await (await authorizedFetch(url)).json(),token=String(value?.startPageToken||"");
+    if(!validChangeToken(token))throw new Error("google-drive-changes-invalid");
+    return {startPageToken:token}
+  }
+  async function changesSince(pageToken){
+    if(!validChangeToken(String(pageToken||"")))throw new Error("google-drive-changes-token-invalid");
+    const url=new URL(DRIVE_CHANGES_URL);
+    url.searchParams.set("pageToken",pageToken);url.searchParams.set("spaces","appDataFolder");url.searchParams.set("includeRemoved","true");url.searchParams.set("pageSize","100");url.searchParams.set("fields","nextPageToken,newStartPageToken,changes(fileId)");
+    const value=await (await authorizedFetch(url)).json(),count=Array.isArray(value?.changes)?value.changes.length:0,more=!!value?.nextPageToken,next=validChangeToken(String(value?.newStartPageToken||""))?String(value.newStartPageToken):"";
+    return {changed:count>0||more,count,more,newStartPageToken:next}
+  }
+
   async function getSyncObject(request={}){
     const remoteObjectId=String(request.remoteObjectId||""),objectKey=String(request.objectKey||""),expectedSha=String(request.contentSha256||"").toLowerCase(),expectedSize=Number(request.byteSize)||0;
     if(!validRemoteId(remoteObjectId)||!objectKey.startsWith("sync/")||!validSha(expectedSha)||expectedSize<1||expectedSize>MAX_SYNC_OBJECT_BYTES)throw new Error("google-drive-sync-object-request-invalid");
@@ -539,6 +557,6 @@
   async function getBackupPage(page={}){return readContentPage(page)}
 
   root.HamboardMobileGoogleDrive=Object.freeze({
-    status,connect,reconnectSilently,disconnect,checkSession,requestAccessToken,listSyncRestoreSource,listSyncObjects,listSyncTopology,listSyncAssetDescriptors,getSyncObject,getSyncValue,putSyncText,putAssetObject,putSyncValue,deleteSyncObject,putSyncCheckpoint,loadObjectIndex,getObjectByKey,listBackups,getBackupManifest,getBackupPage,configuredAuthBaseUrl,sha256Hex
+    status,connect,reconnectSilently,disconnect,checkSession,requestAccessToken,listSyncRestoreSource,listSyncObjects,listSyncTopology,changesStartToken,changesSince,listSyncAssetDescriptors,getSyncObject,getSyncValue,putSyncText,putAssetObject,putSyncValue,deleteSyncObject,putSyncCheckpoint,loadObjectIndex,getObjectByKey,listBackups,getBackupManifest,getBackupPage,configuredAuthBaseUrl,sha256Hex
   });
 })(typeof globalThis!=="undefined"?globalThis:this);

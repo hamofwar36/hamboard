@@ -108,7 +108,9 @@ await check("both devices edit the same note: Windows keeps the id, phone text s
   const original=phone.state.notes.find(n=>n.id==="n1"),copy=phone.state.notes.find(n=>n.id!=="n1");
   assert.equal(original.content,"<p>PC 버전</p>");assert.equal(copy.content,"<p>폰 버전</p>");assert.match(copy.title,/충돌 복사본/);
   await pc.pull();assert.equal(pc.state.notes.length,2,"the copy reaches Windows");
-  assert.ok(phone.events.some(([name])=>name==="conflicts"))
+  const event=phone.events.find(([name])=>name==="conflicts"),rows=event[1];assert.equal(rows[0].title,original.title.replace(/ \(충돌 복사본\)$/,""),"the conflict carries the note title");
+  const message=coord.conflictNotice(rows.map(row=>({type:row.type,title:row.title,outcome:/copy/.test(row.kind)?"copy":"remote-kept"})));
+  assert.ok(message.includes(`노트 ‘${rows[0].title}’`)&&message.includes("(충돌 복사본)"),message)
 });
 
 await check("simultaneous commits on one base: the later one withdraws and re-commits on top",async()=>{
@@ -661,6 +663,27 @@ await check("background publish removes an old stored presence after publishing"
   await phone.metaStore.write({...phone.metaStore.peek(),presence:legacy});
   const worker=phone.worker();await worker.init();assert.ok((await worker.sync("background")).committed);
   assert.equal([...d.files.values()].filter(file=>coord.isPresence(file.meta)).length,0)
+});
+
+await check("change feed: idle phone polls skip the commit listing until Drive reports a change",async()=>{
+  const d=createDrive(),p=createDesktop(d);let changes=0,lists=0,feedError=false;
+  for(const name of ["put","deleteSyncObject"]){const original=d[name].bind(d);d[name]=async(...args)=>{changes++;return original(...args)}}
+  const listTopology=d.listSyncTopology.bind(d);d.listSyncTopology=async()=>{lists++;return listTopology()};
+  d.changesStartToken=async()=>({startPageToken:`c${changes}`});
+  d.changesSince=async token=>{if(feedError)throw new Error("google-drive-http-500");return {changed:changes>Number(String(token).slice(1)),newStartPageToken:`c${changes}`}};
+  await p.commit([{entityType:"note",entityId:"n1",operation:"upsert",payload:note("n1","PC")}]);
+  const ph=createMobile(d);await ph.engine.init();await ph.engine.link();
+  await ph.engine.sync("poll");const afterFirst=lists;
+  const quiet=await ph.engine.sync("poll");assert.equal(quiet.quiet,true);assert.equal(lists,afterFirst,"no listing while nothing changed");
+  await p.commit([{entityType:"note",entityId:"n1",operation:"upsert",payload:note("n1","PC 수정")}]);
+  const pulled=await ph.engine.sync("poll");assert.ok(!pulled.quiet);assert.ok(lists>afterFirst);assert.equal(ph.state.notes[0].title,"PC 수정","the change arrives on the next poll");
+  await ph.engine.sync("poll");let before=lists;assert.equal((await ph.engine.sync("poll")).quiet,true);assert.equal(lists,before);
+  ph.edit(s=>{s.notes[0].title="폰 수정"});const pushed=await ph.engine.sync("poll");assert.ok(pushed.committed,"local edits always run a full cycle");
+  await ph.engine.sync("poll");before=lists;advance(61000);await ph.engine.sync("poll");assert.ok(lists>before,"a full listing still runs every minute");
+  before=lists;feedError=true;await ph.engine.sync("poll");assert.ok(lists>before,"a feed error falls back to listing");feedError=false;
+  before=lists;await p.startEditing("note:n1");await ph.engine.sync("poll");assert.ok(ph.engine.documentLock("note:n1"),"the new lock is seen");await ph.engine.sync("poll");assert.ok(lists>before+1,"while another device holds a lock, every poll lists");
+  await p.stopEditing();await ph.engine.sync("poll");assert.equal(ph.engine.documentLock("note:n1"),null,"the lock is released");
+  before=lists;await ph.engine.sync("return");assert.ok(lists>before,"other reasons always list")
 });
 
 for(const phone of sharedPhones){phone.page.stopPolling();await phone.page.releasePresence("qa-done").catch(()=>{})}

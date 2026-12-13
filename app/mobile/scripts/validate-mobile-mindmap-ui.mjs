@@ -91,7 +91,7 @@ await check("pinch zoom over nodes never changes layout",async()=>{
  const before=JSON.stringify(getMap()),v=currentView();pointer(box("a"),"pointerdown",100,150,1);pointer(box("b"),"pointerdown",200,150,2);pointer(surface,"pointermove",250,150,2);pointer(surface,"pointerup",100,150,1);pointer(surface,"pointerup",250,150,2);assert.ok(currentView().z>v.z);assert.equal(JSON.stringify(getMap()),before)
 });
 await check("group endpoints and edge labels render; node taps select without opening a keyboard",async()=>{
- assert.equal(doc.querySelectorAll("#mindmapReaderEdges line").length,1);assert.equal(doc.querySelector("#mindmapReaderEdges text").textContent,"그룹 연결");tap("a");assert.ok(action("edit"));assert.equal(doc.querySelector(".mm-panel"),null)
+ assert.equal(doc.querySelectorAll("#mindmapReaderEdges .mindmap-readonly-edge").length,1);assert.equal(doc.querySelector("#mindmapReaderEdges text").textContent,"그룹 연결");tap("a");assert.ok(action("edit"));assert.equal(doc.querySelector(".mm-panel"),null)
 });
 await check("a completed layout drag persists freeLayout and preserves desktop fields",async()=>{
  action("layout").click();const before=getMap().nodes[0],v=currentView();drag("a",42,28);await waitSaved();const after=getMap().nodes[0];assert.equal(after.x,Math.round(before.x+42/v.z));assert.equal(after.y,Math.round(before.y+28/v.z));assert.deepEqual(after.freeLayout,{x:after.x,y:after.y,w:after.w,h:after.h});assert.deepEqual(after.desktopOnly,{keep:true});assert.deepEqual(getMap().desktopOnly,{preserved:true})
@@ -156,6 +156,26 @@ await check("resource images use the existing id schema and create independent o
 });
 await check("duplicating an owned image clones its asset instead of sharing a deletable owned id",async()=>{
  const image=getMap().nodes.at(-1),count=getMap().nodes.length;tap(image.id);action("menu").click();[...doc.querySelectorAll(".mm-panel button")].find(button=>button.textContent==="복제").click();await until(()=>getMap().nodes.length===count+1,"image duplicate");const duplicate=getMap().nodes.at(-1);assert.notEqual(duplicate.assetId,image.assetId);assert.equal(duplicate.assetOwned,true);assert.equal(assets.get(duplicate.assetId).uploadState,"pending");assert.ok(assets.has(image.assetId))
+});
+const resetView=async()=>{doc.querySelector(".mm-panel .mm-panel-head button")?.click();if(action("layout").getAttribute("aria-pressed")==="true")action("layout").click();await sleep(20)};
+const gridPx=name=>Number.parseFloat(surface.style.getPropertyValue(name));
+await check("zoom reaches 10% so fit can frame wide maps, and the dot grid keeps a readable spacing at every zoom",async()=>{
+ await resetView();const before=JSON.stringify(getMap());for(let i=0;i<30;i++)action("zoom-out").click();assert.ok(Math.abs(currentView().z-.1)<1e-9,`min zoom ${currentView().z}`);
+ for(const z of [.1,.13,.25,.5,.75,1,1.4,2,2.5]){app.openDocument("mindmap","phone-map");const v=currentView();doc.querySelector("#mindmapReaderCanvas");for(let i=0;i<40;i++)action("zoom-out").click();let guard=0;while(currentView().z<z-1e-9&&guard++<60)action("zoom-in").click();const size=gridPx("--mm-grid-size");assert.ok(size>=18&&size<36,`grid ${size}px at ${currentView().z}`)}
+ for(let i=0;i<30;i++)action("zoom-in").click();assert.ok(Math.abs(currentView().z-2.5)<1e-9);assert.ok(doc.querySelector("#mmZoomChip").textContent==="250%");assert.equal(JSON.stringify(getMap()),before)
+});
+await check("the dot grid moves with the map while panning",async()=>{
+ await resetView();const x0=gridPx("--mm-grid-x"),y0=gridPx("--mm-grid-y");pointer(surface,"pointerdown",300,400);pointer(surface,"pointermove",337,421);pointer(surface,"pointerup",337,421);await sleep(20);
+ assert.ok(Math.abs(gridPx("--mm-grid-x")-x0-37)<1e-6&&Math.abs(gridPx("--mm-grid-y")-y0-21)<1e-6)
+});
+await check("selecting a node highlights its connections without rebuilding nodes or reloading images",async()=>{
+ await resetView();doc.querySelector('[data-mm-action="fit"]').click();const nodeBox=box("b");tap("b");assert.equal(box("b"),nodeBox,"node element reused");assert.ok(nodeBox.classList.contains("mm-selected"));
+ const edge=doc.querySelector('#mindmapReaderEdges .mindmap-readonly-edge[data-mm-to="b"]');assert.ok(edge.classList.contains("mm-active"));tap("a");assert.ok(!edge.classList.contains("mm-active"));assert.ok(!box("b").classList.contains("mm-selected"))
+});
+await check("double tap on empty space zooms in there and never edits the document",async()=>{
+ await resetView();doc.querySelector('[data-mm-action="fit"]').click();await sleep(20);const before=JSON.stringify(getMap()),v=currentView(),tapAt=(x,y)=>{pointer(surface,"pointerdown",x,y);pointer(surface,"pointerup",x,y)};
+ tapAt(50,60);tapAt(52,61);await sleep(320);const after=currentView();assert.ok(Math.abs(after.z-Math.min(2.5,v.z*2))<1e-6,`zoom ${v.z} -> ${after.z}`);
+ assert.ok(Math.abs((52-after.x)/after.z-(52-v.x)/v.z)<1e-6&&Math.abs((61-after.y)/after.z-(61-v.y)/v.z)<1e-6,"point under the finger stays put");assert.equal(JSON.stringify(getMap()),before)
 });
 await check("mobile grid edits keep the exact geometry Windows computes when reopening the map",async()=>{
  const html=await read(new URL("index.html",new URL("../window/web/",root))),names=["mindmapSortedFreeRect","mindmapSortedNodeGroupId","mindmapSortedAssignScope","mindmapSortedScopeSort","mindmapNodeById","mindmapGroupById","ensureMindmapSortedMeta","mindmapSortedTopItems","mindmapSortedGroupNodes","mindmapSortedNodeSpan","mindmapSortedMetrics","mindmapSortedPlaceNodes","mindmapSortedLayout"];

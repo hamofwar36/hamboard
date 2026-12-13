@@ -148,7 +148,35 @@
     return name===text(ownDisplayName)&&id?`${name} ·${id.replace(/[^A-Za-z0-9]/g,"").slice(-4)}`:name
   }
 
+  // One wording for automatic conflict handling on every device. `rows` are {type,title,outcome};
+  // outcome: "copy" (the other device's version kept, this device's kept as a copy), "merged",
+  // "remote-kept" (the other device's version kept), "local-kept" (another device deleted it, kept here)
+  // or "restored" (deleted here, but edited on another device, so it came back).
+  const CONFLICT_TYPE_LABELS=Object.freeze({project:"작품",folder:"폴더",mindmap:"마인드맵",note:"노트",character:"캐릭터","character-field-template":"캐릭터 필드",trash:"휴지통 항목","story-template":"스토리 템플릿","calendar-event":"일정","quick-memo":"퀵메모","user-library":"태그·즐겨찾기 설정","work-tracking":"작업 기록"});
+  function conflictTypeLabel(type){return CONFLICT_TYPE_LABELS[text(type)]||"항목"}
+  function conflictTitle(row){const raw=text(row?.title).replace(/<[^>]*>/g," ").replace(/\s+/g," ").trim();return raw.length>40?`${raw.slice(0,40)}…`:raw}
+  function conflictNotice(rows,{historyNote=false}={}){
+    const list=(rows||[]).filter(row=>row&&row.outcome);if(!list.length)return "";
+    const named=row=>{const title=conflictTitle(row),label=conflictTypeLabel(row.type);return title?`${label} ‘${title}’`:label};
+    if(list.length===1){
+      const row=list[0],title=conflictTitle(row),name=named(row);
+      if(row.outcome==="copy")return `두 기기에서 다르게 고친 ${name} — 이 기기의 내용은 ‘${title||conflictTypeLabel(row.type)} (충돌 복사본)’으로 따로 저장했어요.`;
+      if(row.outcome==="merged")return `두 기기에서 고친 ${name}의 내용을 자동으로 합쳤어요.`;
+      if(row.outcome==="local-kept")return `다른 기기에서 삭제한 ${name} — 이 기기에서 고친 내용이 있어 지우지 않고 남겨 두었어요.`;
+      if(row.outcome==="restored")return `이 기기에서 삭제한 ${name} — 다른 기기에서 고친 내용이 있어 다시 살렸어요.`;
+      return `두 기기에서 같은 부분을 고친 ${name} — 다른 기기의 내용으로 맞췄어요.${historyNote?" 이 기기의 내용은 버전 기록에 보관했어요.":""}`
+    }
+    const count=outcome=>list.filter(row=>row.outcome===outcome),copies=count("copy"),parts=[];
+    if(copies.length){const names=copies.slice(0,2).map(row=>`‘${conflictTitle(row)||conflictTypeLabel(row.type)}’`).join(", ");parts.push(`충돌 복사본으로 보존 ${copies.length}건(${names}${copies.length>2?` 외 ${copies.length-2}건`:""})`)}
+    if(count("merged").length)parts.push(`자동 병합 ${count("merged").length}건`);
+    if(count("remote-kept").length)parts.push(`다른 기기 내용으로 맞춤 ${count("remote-kept").length}건`);
+    if(count("local-kept").length)parts.push(`삭제 대신 보존 ${count("local-kept").length}건`);
+    if(count("restored").length)parts.push(`다시 살림 ${count("restored").length}건`);
+    return `동기화 충돌 ${list.length}건을 자동으로 처리했어요 · ${parts.join(" · ")}${historyNote&&count("remote-kept").length?" (이 기기의 이전 내용은 버전 기록에 보관)":""}`
+  }
+
   root.HamboardSyncCoordination=Object.freeze({
+    conflictTypeLabel,conflictNotice,
     LEASE_PREFIX,PRESENCE_PREFIX,PRESENCE_TTL_MS,PRESENCE_RENEW_BEFORE_MS,PRESENCE_IDLE_GRACE_MS,COMMIT_LEASE_TTL_MS,YOUNG_FORK_MS,
     isPresence,isCommitLease,lockableDocumentKey,presenceDocumentKey,presenceObjectKey,presenceRecord,activePresences,blockingPresence,documentLocks,activeCommitLeases,expiredLeaseObjects,
     compareCommits,siblingWinner,isYoungSiblingFork,commitTopology,deviceLabel

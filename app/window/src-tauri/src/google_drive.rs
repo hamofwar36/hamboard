@@ -129,6 +129,41 @@ pub async fn google_drive_list_sync_objects(
     }
 }
 
+// Cheap "did anything change in the app folder?" check used by idle sync polls instead of
+// listing every commit each time. The token comes from Drive's change feed.
+#[tauri::command]
+pub async fn google_drive_changes_start_token(
+    state: tauri::State<'_, GoogleDriveAuthState>,
+) -> Result<Value, String> {
+    #[cfg(target_os = "windows")]
+    {
+        drive_upload::changes_start_token(state.inner()).await
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+        Err("[google-drive-platform-unsupported] Google Drive 변경 확인은 Windows 풀 버전에서 지원합니다.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn google_drive_changes_since(
+    state: tauri::State<'_, GoogleDriveAuthState>,
+    page_token: String,
+) -> Result<Value, String> {
+    #[cfg(target_os = "windows")]
+    {
+        drive_upload::changes_since(state.inner(), &page_token).await
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (state, page_token);
+        Err("[google-drive-platform-unsupported] Google Drive 변경 확인은 Windows 풀 버전에서 지원합니다.".into())
+    }
+}
+
 #[tauri::command]
 pub async fn google_drive_get_sync_object(
     state: tauri::State<'_, GoogleDriveAuthState>,
@@ -1158,6 +1193,67 @@ mod drive_upload {
             "[google-drive-download-commit-failed] 검증된 다운로드 파일을 임시 저장소에 확정하지 못했습니다.".to_string()
         })?;
         Ok(json!({"relativePath": relative_path, "contentSha256": sha, "byteSize": size, "reused": false}))
+    }
+
+    const DRIVE_CHANGES_URL: &str = "https://www.googleapis.com/drive/v3/changes";
+
+    fn valid_change_token(value: &str) -> bool {
+        !value.is_empty() && value.len() <= 512 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+    }
+
+    async fn changes_json(state: &GoogleDriveAuthState, url: Url, stage: &str) -> Result<Value, String> {
+        let client = drive_client()?;
+        let token = access_token(state).await?;
+        let response = client
+            .get(url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(|_| "[google-drive-changes-network-failed] Google Drive 변경 내역을 확인하지 못했습니다.".to_string())?;
+        if !response.status().is_success() {
+            return Err(drive_error(state, response.status(), stage));
+        }
+        let bytes = response.bytes().await.map_err(|_| {
+            "[google-drive-changes-read-failed] Google Drive 변경 내역을 읽지 못했습니다.".to_string()
+        })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            "[google-drive-changes-invalid] Google Drive 변경 내역 응답이 올바르지 않습니다.".to_string()
+        })
+    }
+
+    pub async fn changes_start_token(state: &GoogleDriveAuthState) -> Result<Value, String> {
+        let mut url = Url::parse(&format!("{DRIVE_CHANGES_URL}/startPageToken")).map_err(|_| {
+            "[google-drive-changes-url-invalid] Google Drive 변경 확인 주소를 만들지 못했습니다.".to_string()
+        })?;
+        url.query_pairs_mut().append_pair("fields", "startPageToken");
+        let value = changes_json(state, url, "changes-token").await?;
+        let start = value.get("startPageToken").and_then(Value::as_str).unwrap_or("");
+        if !valid_change_token(start) {
+            return Err("[google-drive-changes-invalid] Google Drive 변경 확인 기준점이 올바르지 않습니다.".into());
+        }
+        Ok(json!({ "startPageToken": start }))
+    }
+
+    // Only answers whether something changed in appDataFolder since `page_token`; the caller then
+    // runs its normal listing. Pages are not walked: one change is enough to know a listing is due.
+    pub async fn changes_since(state: &GoogleDriveAuthState, page_token: &str) -> Result<Value, String> {
+        if !valid_change_token(page_token) {
+            return Err("[google-drive-changes-token-invalid] Google Drive 변경 확인 기준점이 올바르지 않습니다.".into());
+        }
+        let mut url = Url::parse(DRIVE_CHANGES_URL).map_err(|_| {
+            "[google-drive-changes-url-invalid] Google Drive 변경 확인 주소를 만들지 못했습니다.".to_string()
+        })?;
+        url.query_pairs_mut()
+            .append_pair("pageToken", page_token)
+            .append_pair("spaces", "appDataFolder")
+            .append_pair("includeRemoved", "true")
+            .append_pair("pageSize", "100")
+            .append_pair("fields", "nextPageToken,newStartPageToken,changes(fileId)");
+        let value = changes_json(state, url, "changes-list").await?;
+        let count = value.get("changes").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        let more = value.get("nextPageToken").and_then(Value::as_str).map(|token| !token.is_empty()).unwrap_or(false);
+        let next_start = value.get("newStartPageToken").and_then(Value::as_str).filter(|token| valid_change_token(token)).unwrap_or("");
+        Ok(json!({ "changed": count > 0 || more, "count": count, "more": more, "newStartPageToken": next_start }))
     }
 
     pub async fn list_sync_objects(state: &GoogleDriveAuthState, scope: &str) -> Result<Value, String> {
@@ -2190,7 +2286,16 @@ mod drive_upload {
 
     #[cfg(test)]
     mod tests {
-        use super::{file_url, media_url, is_upload_staging_name, backup_summary};
+        use super::{file_url, media_url, is_upload_staging_name, backup_summary, valid_change_token};
+
+        #[test]
+        fn change_feed_tokens_are_validated_before_use() {
+            assert!(valid_change_token("12345"));
+            assert!(valid_change_token("abc-DEF_1.2~"));
+            assert!(!valid_change_token(""));
+            assert!(!valid_change_token("a&b=c"));
+            assert!(!valid_change_token(&"1".repeat(513)));
+        }
 
         #[test]
         fn backup_listing_does_not_return_document_bodies() {

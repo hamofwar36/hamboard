@@ -18,14 +18,18 @@ function functionSource(name){
   return end<0?rest:rest.slice(0,end+1)
 }
 const constantsLine=html.split("\n").find(line=>line.startsWith("const SYNC_PROTOCOL_VERSION=1,"));
+const autoCopyLine=html.split("\n").find(line=>line.startsWith("const SYNC_AUTO_COPY_TYPES="));
+const feedLines=["const SYNC_FULL_LIST_INTERVAL_MS=","let syncChangeToken="].map(prefix=>html.split("\n").find(line=>line.startsWith(prefix)));
+assert.ok(feedLines.every(Boolean),"change feed state lines");
+assert.ok(autoCopyLine,"automatic conflict copy types line");
 assert.ok(constantsLine,"sync constants line");
 
 const LATENCY=40,LEASE_MS=100,CLEANUP_MS=800;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const REAL=["runAutomaticSync","syncCheckOnReturn","syncReturnProbe","syncCaptureWorkTracking","syncWorkTrackingCaptureDue","normalizeSyncWorkTracking","dataRecords","syncUpdateRemotePresence","syncCommitTopology","syncUserIdle","syncDesiredPollInterval","scheduleAutomaticSync","syncHideReturnGate","syncErrorText","syncFailureKind","syncFailureRetryDelay","syncPresenceDecision","syncPresenceTick","syncLocalPendingForPresence","startAutomaticSync","syncInstallIdleReturnGuard","syncMarkAway","syncHandleReturn","syncFinalPushBeforeExit","syncPrepareForAppUpdate","syncResumeAfterAppUpdateFailure","syncPreserveConflict","syncConflictJson","syncConflictMergeWorkTracking","syncUploadBlocked","syncPresenceAfterLocalWrite","syncWindowFocused","syncUserEditingNow","syncInstallEditInputTracker","syncIsDocumentChange","syncShouldBatchDeviceData","syncCurrentDocumentLock","syncRefreshDocumentLock","syncClearDocumentLocks","syncNoticeDocumentLocked"];
+const REAL=["syncQuietSinceLastCheck","syncRefreshChangeToken","syncAutoResolveConflicts","syncAutoConflictPlan","syncConflictValueLabel","syncConflictTypeLabel","runAutomaticSync","syncCheckOnReturn","syncReturnProbe","syncCaptureWorkTracking","syncWorkTrackingCaptureDue","normalizeSyncWorkTracking","dataRecords","syncUpdateRemotePresence","syncCommitTopology","syncUserIdle","syncDesiredPollInterval","scheduleAutomaticSync","syncHideReturnGate","syncErrorText","syncFailureKind","syncFailureRetryDelay","syncPresenceDecision","syncPresenceTick","syncLocalPendingForPresence","startAutomaticSync","syncInstallIdleReturnGuard","syncMarkAway","syncHandleReturn","syncFinalPushBeforeExit","syncPrepareForAppUpdate","syncResumeAfterAppUpdateFailure","syncPreserveConflict","syncConflictJson","syncConflictMergeWorkTracking","syncUploadBlocked","syncPresenceAfterLocalWrite","syncWindowFocused","syncUserEditingNow","syncInstallEditInputTracker","syncIsDocumentChange","syncShouldBatchDeviceData","syncCurrentDocumentLock","syncRefreshDocumentLock","syncClearDocumentLocks","syncNoticeDocumentLocked"];
 
 function createWorld(){
-  const world={conflicts:[],objects:[{syncType:"commit",objectKey:"sync/commits/rev-0.json",revision:"rev-0",baseRevision:"",deviceId:"device-me",createdAtMs:"1",remoteObjectId:"f0"}],baseRevision:"rev-0",pending:[],events:[],gate:[],remoteApplied:false,seq:0,errors:[],workStart:Date.now(),checkpointUploads:true};
+  const world={toasts:[],conflicts:[],objects:[{syncType:"commit",objectKey:"sync/commits/rev-0.json",revision:"rev-0",baseRevision:"",deviceId:"device-me",createdAtMs:"1",remoteObjectId:"f0"}],baseRevision:"rev-0",pending:[],events:[],gate:[],remoteApplied:false,seq:0,errors:[],workStart:Date.now(),checkpointUploads:true};
   let fileId=1;const drive=async(label,ms=LATENCY)=>{world.events.push(label);await sleep(ms)};
   const workRow=value=>({entityType:"work-tracking",entityId:"main",operation:"upsert",payloadJson:JSON.stringify(value),payloadSha256:"0".repeat(64)});
   const ctx=vm.createContext({
@@ -34,7 +38,7 @@ function createWorld(){
     $:()=>null,isDataRecord:value=>!!value&&typeof value==="object"&&!Array.isArray(value),
     DiagnosticsLog:{info:(area,event)=>world.events.push(`log:${event}`),warn:(area,event)=>world.events.push(`log:${event}`),error:(area,event,detail)=>{world.events.push(`log:${event}`);world.errors.push(detail?.error||event)}},
     safeRunAsync:(label,task)=>Promise.resolve().then(task).catch(error=>world.errors.push(error)),
-    toast:()=>{},uid:()=>`${Date.now()}-${fileId++}`,readState:value=>value,cloneData:value=>structuredClone(value),
+    toast:message=>world.toasts.push(String(message)),uid:()=>`${Date.now()}-${fileId++}`,readState:value=>value,cloneData:value=>structuredClone(value),
     normalizeCloudImageQuality:()=>"balanced",SCHEMA_VERSION:1,
     state:{schemaVersion:1,settings:{},workTrackingSync:{programs:[],daily:[]}},
     WorkTrackingRepository:{exportAll:async()=>({programs:[{id:"p1",display_name:"CLIP STUDIO",executable_path:"C:/clip.exe",executable_name:"clip.exe",created_at_ms:1,updated_at_ms:1,archived_at_ms:null}],daily:[{program_id:"p1",work_date:"2026-09-25",seconds:Math.floor((Date.now()-world.workStart)/20),updated_at_ms:Date.now()}]})},
@@ -67,6 +71,7 @@ function createWorld(){
     syncSetNoteOpenGuard:()=>{},
     syncApplyAutomaticRebaseline:async()=>({blocked:"not-simulated"}),
     syncReadCommit:async object=>{await drive("read-commit");return {revision:object.revision,deviceId:object.deviceId,clientProfile:"desktop",changes:[{entityType:"note",entityId:"n1",operation:"upsert",payload:{id:"n1",title:"PC2"}}]}},
+    syncResolveConflictRecord:async(conflict,resolution)=>{const row=world.conflicts.find(item=>item.id===conflict.id);row.status="resolved";row.resolution=resolution;return world.conflicts.filter(item=>item.status==="unresolved")},
     syncEntityKey:(type,id)=>`${type}:${id}`,syncTransientEditReason:()=>"",syncEmptyRemoteState:()=>({schemaVersion:1}),
     syncApplyChanges:value=>value,syncChangedEntityKeys:()=>new Set(["note:n1"]),syncMissingStateAssets:async()=>({referenced:0,missing:[]}),syncEnsureStateAssets:async()=>{},syncAdoptMergedState:()=>{},
     syncApplyWorkTracking:async()=>{},syncInvalidateChangedHistories:()=>{},syncRefreshAfterRemoteApply:()=>({rendered:true}),
@@ -77,7 +82,7 @@ function createWorld(){
   });
   vm.runInContext(safetySource,ctx);vm.runInContext(modelSource,ctx);vm.runInContext(coordinationSource,ctx);
   vm.runInContext("var TransferSafety=HamboardTransferSafety,DataTransferCoordinator=TransferSafety.createCoordinator(),SyncStateModel=HamboardSyncStateModel,SyncCoordination=HamboardSyncCoordination,SYNC_CLIENT_PROFILES=SyncStateModel.CLIENT_PROFILES",ctx);
-  vm.runInContext(constantsLine.replace(/^const /,"var "),ctx);
+  vm.runInContext(constantsLine.replace(/^const /,"var "),ctx);vm.runInContext(autoCopyLine.replace(/^const /,"var "),ctx);for(const line of feedLines)vm.runInContext(line.replace(/^(?:const|let) /,"var "),ctx);
   vm.runInContext("var syncAutomaticTimer=0,syncAutomaticTimerDueAt=0,syncAutomaticPromise=null,syncManualImportPromise=null,syncReconnectImportPending=false,cloudBackupUploadPromise=null,syncRemoteLease=null,syncConflictBlocked=false,syncInternalStateWrite=false,syncAutomaticFailureCount=0,syncAutomaticRetryNotBefore=0,syncRejectedRemoteCommit=null,syncReturnGate=false,syncReturnGateRun=0,syncNoteOpenGuardId='',syncWindowWasAway=false,syncCloudKnownConnected=true,syncAutomaticRerunRequested=false,syncOwnPresence=null,syncRemoteDocLocks=new Map(),syncReadonlyNoticeAt=0,syncLastUserInputAt=Date.now(),syncLastEditInputAt=0,SYNC_PRESENCE_INPUT_WINDOW_MS=5000,SYNC_DEVICE_DATA_PUBLISH_INTERVAL_MS=600000,syncDeviceDataPublishedAt=0,syncWorkTrackingCapturedAt=0,syncOutboxTimer=0,syncLastLocalWriteAt=0,syncPresenceTimer=0,syncPresencePromise=null,syncAppUpdateInProgress=false,syncAwaySince=0,syncOutboxFirstRequestAt=0,syncLocalWriteSincePrepare=false,syncOwnLease=null,syncConflictNoticeAt=0,SYNC_RETURN_GATE_SHORT_AWAY_MS=3000",ctx);
   for(const name of REAL){const source=functionSource(name);if(source)vm.runInContext(source,ctx)}
   ctx.SYNC_READONLY_POLL_INTERVAL_MS=30;
@@ -213,7 +218,7 @@ await check("utilities, work tracking and workspace never count as editing and w
 await check("device-generated writes do not trigger the fast re-publish loop",async()=>{
   const scheduled=[];
   const ctx=vm.createContext({Date,Math,setTimeout,clearTimeout,safeRunAsync:(label,task)=>Promise.resolve().then(task),DiagnosticsLog:{info(){},warn(){},error(){}},SyncRepository:{prepareOutbox:async()=>({})},syncPresenceAfterLocalWrite:async()=>{},scheduleAutomaticSync:delay=>scheduled.push(delay),syncDesiredPollInterval:()=>5000});
-  vm.runInContext(constantsLine.replace(/^const /,"var "),ctx);
+  vm.runInContext(constantsLine.replace(/^const /,"var "),ctx);vm.runInContext(autoCopyLine.replace(/^const /,"var "),ctx);for(const line of feedLines)vm.runInContext(line.replace(/^(?:const|let) /,"var "),ctx);
   vm.runInContext("var syncOutboxTimer=0,syncOutboxFirstRequestAt=0,syncLocalWriteSincePrepare=false,syncLastLocalWriteAt=0,syncInternalStateWrite=false",ctx);
   vm.runInContext(functionSource("scheduleSyncOutboxPreparation"),ctx);vm.runInContext(functionSource("syncMarkLocalWrite"),ctx);
   ctx.scheduleSyncOutboxPreparation(0);await sleep(30);
@@ -264,7 +269,7 @@ await check("app update: pending changes are published, sync stops, lease and pr
 const noteRow=(id,title)=>({entityType:"note",entityId:id,operation:"upsert",payloadJson:JSON.stringify({id,title}),basePayloadJson:JSON.stringify({id,title:"원본"}),payloadSha256:"0".repeat(64)});
 const remoteNoteCommit=()=>({syncType:"commit",objectKey:"sync/commits/rev-pc2.json",revision:"rev-pc2",baseRevision:"rev-0",deviceId:"device-pc2",createdAtMs:String(Date.now()),remoteObjectId:"fx"});
 
-await check("field report 2: an item changed on both devices is kept as a conflict, and the gate lifts instead of failing",async()=>{
+await check("field report 2: an item changed on both devices is kept as a conflict copy, the gate lifts, and uploads continue",async()=>{
   const {world,ctx}=createWorld();
   world.pending=[noteRow("n1","이 PC에서 고친 제목")];world.objects.push(remoteNoteCommit());
   const gateMs=await returnToWindow(ctx);
@@ -275,10 +280,44 @@ await check("field report 2: an item changed on both devices is kept as a confli
   assert.deepEqual(JSON.parse(world.conflicts[0].remote_json),{id:"n1",title:"PC2"});
   assert.equal(world.baseRevision,"rev-pc2","the rest of the remote history is applied");
   assert.ok(gateMs<2000);
-  ctx.syncWorkTrackingCapturedAt=Date.now();const next=await ctx.runAutomaticSync("scheduled");assert.equal(next.blocked,"entity-conflict","uploads wait for the user's choice, as designed");
+  ctx.syncWorkTrackingCapturedAt=Date.now();const next=await ctx.runAutomaticSync("scheduled");assert.notEqual(next.blocked,"entity-conflict","a conflict no longer stops uploads");assert.equal(next.synced,true,`cycle finishes (${JSON.stringify(next)})`);
+  assert.equal(world.conflicts[0].status,"resolved","the record stays as history, resolved");assert.equal(world.conflicts[0].resolution,"keep-both","the other device's version is kept and this PC's version becomes a copy");
+  assert.ok(world.toasts.some(message=>message.includes("노트 ‘이 PC에서 고친 제목’")&&message.includes("(충돌 복사본)")),`the notice names the item (${world.toasts.join(" | ")})`);assert.equal(ctx.syncConflictBlocked,false);
   await settle(ctx)
 });
 
+await check("a conflict that cannot be resolved automatically still holds uploads, as before",async()=>{
+  const {world,ctx}=createWorld();
+  world.pending=[noteRow("n1","이 PC에서 고친 제목")];world.objects.push(remoteNoteCommit());await returnToWindow(ctx);
+  ctx.syncResolveConflictRecord=async()=>{throw new Error("sync-conflict-assets-not-local")};ctx.syncWorkTrackingCapturedAt=Date.now();
+  const next=await ctx.runAutomaticSync("scheduled");assert.equal(next.blocked,"entity-conflict");assert.equal(world.conflicts[0].status,"unresolved");assert.equal(ctx.syncConflictBlocked,true);
+  await settle(ctx)
+});
+await check("automatic conflict handling waits while that document is being typed in",async()=>{
+  const {world,ctx}=createWorld();
+  world.pending=[noteRow("n1","이 PC에서 고친 제목")];world.objects.push(remoteNoteCommit());await returnToWindow(ctx);
+  ctx.syncTransientEditReason=keys=>keys.has("note:n1")?"active-document-editor":"";ctx.syncWorkTrackingCapturedAt=Date.now();
+  const next=await ctx.runAutomaticSync("scheduled");assert.equal(next.deferred,"active-editor");assert.equal(world.conflicts[0].status,"unresolved","nothing replaced while typing");
+  ctx.syncTransientEditReason=()=>"";const after=await ctx.runAutomaticSync("scheduled");assert.equal(after.synced,true);assert.equal(world.conflicts[0].resolution,"keep-both");
+  await settle(ctx)
+});
+await check("change feed: idle polls skip the full commit listing until Drive reports a change",async()=>{
+  const {world,ctx}=createWorld();let feed={changed:false},feedCalls=0,tokenCalls=0;
+  ctx.GoogleDriveService.changesStartToken=async()=>{tokenCalls++;return {startPageToken:`t${tokenCalls}`}};
+  ctx.GoogleDriveService.changesSince=async token=>{feedCalls++;if(feed.error)throw new Error("google-drive-request-failed");return {changed:feed.changed,newStartPageToken:`${token}+`}};
+  ctx.syncWorkTrackingCapturedAt=Date.now();world.pending=[];
+  const lists=()=>world.events.filter(item=>item==="list:topology").length;
+  await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.equal(lists(),1,"first poll lists everything");assert.equal(tokenCalls,1,"and takes a feed token before listing");
+  const quiet=await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.equal(quiet.quiet,true);assert.equal(lists(),1,"quiet poll does not list");assert.equal(feedCalls,1);
+  feed.changed=true;const changed=await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.ok(!changed.quiet);assert.equal(lists(),2,"a reported change triggers the listing");assert.equal(tokenCalls,1,"the feed's own next token is reused");
+  feed.changed=false;await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.equal(lists(),2);
+  world.pending=[noteRow("n9","local edit")];await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.ok(lists()>=3,"local edits always run a full cycle (it also re-lists to verify its commit)");world.pending=[];
+  await ctx.runAutomaticSync("scheduled");await settle(ctx);const before=lists();
+  ctx.syncLastFullListAt=Date.now()-61000;await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.equal(lists(),before+1,"a full listing still runs every minute");
+  feed.error=true;await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.equal(lists(),before+2,"a feed error falls back to listing");feed.error=false;
+  ctx.syncRemoteDocLocks=new Map([["note:n1",{deviceId:"phone"}]]);await ctx.runAutomaticSync("scheduled");await settle(ctx);assert.equal(lists(),before+3,"while another device holds a lock, every poll lists");ctx.syncRemoteDocLocks=new Map();
+  await ctx.runAutomaticSync("window-return");await settle(ctx);assert.equal(lists(),before+4,"returning to the window always lists")
+});
 await check("a retried pull does not store the same conflict twice",async()=>{
   const {world,ctx}=createWorld();
   world.pending=[noteRow("n1","이 PC에서 고친 제목")];world.objects.push(remoteNoteCommit());world.failApplyOnce=true;ctx.syncWorkTrackingCapturedAt=Date.now();

@@ -1964,6 +1964,8 @@ pub fn run() {
             google_drive::google_drive_cleanup_backup_assets,
             google_drive::google_drive_cleanup_shared_content,
             google_drive::google_drive_list_sync_objects,
+            google_drive::google_drive_changes_start_token,
+            google_drive::google_drive_changes_since,
             google_drive::google_drive_get_sync_object,
             google_drive::google_drive_delete_sync_object,
             work_tracker::work_tracker_status,
